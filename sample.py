@@ -24,6 +24,7 @@ Usage examples
 import argparse
 import os
 from pathlib import Path
+from typing import Optional
 
 import torch
 
@@ -84,7 +85,7 @@ def generate(
     ddim_steps: int,
     eta: float,
     num_samples: int,
-    class_label: int | None,
+    class_label: Optional[int],
     guidance_scale: float,
     device: torch.device,
     output_path: str,

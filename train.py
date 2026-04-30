@@ -20,6 +20,7 @@ Usage examples
 import argparse
 import os
 from pathlib import Path
+from typing import Optional
 
 import torch
 import torch.optim as optim
@@ -104,7 +105,7 @@ def parse_args() -> TrainingConfig:
 # Training loop
 # ---------------------------------------------------------------------------
 
-def train(cfg: TrainingConfig, resume: str | None = None) -> None:
+def train(cfg: TrainingConfig, resume: Optional[str] = None) -> None:
     set_seed(cfg.seed)
 
     device = torch.device(
