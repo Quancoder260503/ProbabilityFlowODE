@@ -122,6 +122,13 @@ class LossType(enum.Enum):
     def is_variational_bound(self):
         return self == LossType.KL or self == LossType.RESCALE_KL
 
+loss_type_dict = {
+    'mse'         : LossType.MSE,
+    'rescale_mse' : LossType.RESCALE_MSE,
+    'kl'          : LossType.KL,
+    'rescale_kl'  : LossType.RESCALE_KL,
+}
+
 def extract_into_tensor(arr, timesteps, broadcast_shape):
     """
     Extract values from a 1-D numpy array for a batch of indices 
@@ -167,12 +174,44 @@ class GaussianDiffusion(object):
             **kwargs, 
         ):
         
-        assert model_mean_type in mean_type_dict.keys(), f"predict = {model_mean_type} not supported" 
-        self.model_mean_type = mean_type_dict[model_mean_type] 
-        assert model_var_type  in var_type_dict.keys(),  f"var_type = {model_var_type} not supported"
-        self.model_var_type  = var_type_dict[model_var_type]
+        if isinstance(model_mean_type, ModelMeanType):
+            self.model_mean_type = model_mean_type
+        elif isinstance(model_mean_type, str):
+            model_mean_type = model_mean_type.lower()
+            assert model_mean_type in mean_type_dict, f"predict = {model_mean_type} not supported"
+            self.model_mean_type = mean_type_dict[model_mean_type]
+        elif isinstance(model_mean_type, int):
+            mean_type_keys = ['previous_x', 'start_x', 'epsilon']
+            assert 0 <= model_mean_type < len(mean_type_keys), f"predict = {model_mean_type} not supported"
+            self.model_mean_type = mean_type_dict[mean_type_keys[model_mean_type]]
+        else:
+            raise TypeError(f"Unsupported model_mean_type type: {type(model_mean_type)}")
 
-        self.loss_type         = loss_type
+        if isinstance(model_var_type, ModelVarType):
+            self.model_var_type = model_var_type
+        elif isinstance(model_var_type, str):
+            model_var_type = model_var_type.lower()
+            assert model_var_type in var_type_dict, f"var_type = {model_var_type} not supported"
+            self.model_var_type = var_type_dict[model_var_type]
+        elif isinstance(model_var_type, int):
+            var_type_keys = ['learned', 'fixed_small', 'fixed_large', 'learned_range']
+            assert 0 <= model_var_type < len(var_type_keys), f"var_type = {model_var_type} not supported"
+            self.model_var_type = var_type_dict[var_type_keys[model_var_type]]
+        else:
+            raise TypeError(f"Unsupported model_var_type type: {type(model_var_type)}")
+
+        if isinstance(loss_type, LossType):
+            self.loss_type = loss_type
+        elif isinstance(loss_type, str):
+            loss_type = loss_type.lower()
+            assert loss_type in loss_type_dict, f"loss_type = {loss_type} not supported"
+            self.loss_type = loss_type_dict[loss_type]
+        elif isinstance(loss_type, int):
+            loss_type_keys = ['mse', 'rescale_mse', 'kl', 'rescale_kl']
+            assert 0 <= loss_type < len(loss_type_keys), f"loss_type = {loss_type} not supported"
+            self.loss_type = loss_type_dict[loss_type_keys[loss_type]]
+        else:
+            raise TypeError(f"Unsupported loss_type type: {type(loss_type)}")
         self.loss_multipliers  = loss_multipliers 
         self.rescale_timesteps = rescale_timesteps
         self.noise_stdev       = noise_stdev # Gaussian noise standard deviation 
@@ -191,26 +230,32 @@ class GaussianDiffusion(object):
         self.alphas_cumprod_prev = np.append(1.0, self.alphas_cumprod[:-1])  # 1.0, \bar{\alpha_1}, \bar{\alpha_2}, ..., \bar{\alpha_{N - 1}},  # shift left by one
         self.alphas_cumprod_next = np.append(self.alphas_cumprod[1:], 0.0)   # \bar{\alpha_2}, \bar{\alpha_3},      ..., \bar{\alpha_{N}}, 0.0, # shift right by one   
         
-        assert self.alphas_cumprod_prev.shape == (self.num_timesteps)            
+        assert self.alphas_cumprod_prev.shape == (self.num_timesteps,)            
 
-        # distribution params for the Gaussian parameters trick 
-        # q(x_{t} | x_{0}) = \mathcal{N}(x_{t} | x_{0}\sqrt{\bar{\alpha}_i}, (1 - \bar{\alpha}_i) \mathbf{I})
+        """
+        distribution params for the Gaussian parameters trick 
+        1. q(x_{t} | x_{0}) = \mathcal{N}(x_{t} | x_{0}\sqrt{\bar{\alpha}_i}, (1 - \bar{\alpha}_i) \mathbf{I})
+        2. \log{1 - \bar{\alpha}_i}
+        """
         self.sqrt_alphas_cumprod           = np.sqrt(self.alphas_cumprod)     
         self.sqrt_one_minus_alphas_cumprod = np.sqrt(1.0 - self.alphas_cumprod)
-        # \log{1 - \bar{\alpha}_i}
         self.log_one_minus_alphas_cumprod  = np.log(1.0  - self.alphas_cumprod)
 
-        # To construct eps from x_{0} and vice-versa 
-        # \sqrt{\frac{1}{{\bar{\alpha}_i}}
+        """
+        To construct eps from x_{0} and vice-versa 
+        1. \sqrt{\frac{1}{{\bar{\alpha}_i}}
+        2. \sqrt{\frac{1}{\bar{\alpha}_i} - 1.0}
+        """
+
         self.sqrt_recip_alphas_cumprod     = np.sqrt(1.0 / self.alphas_cumprod)
-        # \sqrt{\frac{1}{\bar{\alpha}_i} - 1.0}
         self.sqrt_recipm1_alphas_cumprod   = np.sqrt(1.0 / self.alphas_cumprod - 1.0)
 
-        # calculate the distribution params for the ground truth Gaussian posterior q(x_{t - 1} | x_{0}, x_{t})
-        # q(x_{t - 1} | x_{0}, x_{t}) = \mathcal{N}(x_{t - 1} | x_0 * \frac{\beta_{t} \sqrt{\bar{\alpha}_{t - 1}}}{1 - \bar{\alpha}_{t}} +
-        #                                                       x_t * \frac{\sqrt{1 - \beta_{t}} (1 - \bar{\alpha}_{t - 1})}{1 - \bar{\alpha}_t}, 
-        #                                                       \frac{(1 - \bar{\alpha}_{t - 1})\beta_{t}}{1 - \bar{\alpha}_t} 
-        
+        """
+        calculate the distribution params for the ground truth Gaussian posterior q(x_{t - 1} | x_{0}, x_{t})
+        q(x_{t - 1} | x_{0}, x_{t}) = \mathcal{N}(x_{t - 1} | x_0 * \frac{\beta_{t} \sqrt{\bar{\alpha}_{t - 1}}}{1 - \bar{\alpha}_{t}} +
+                                                               x_t * \frac{\sqrt{1 - \beta_{t}} (1 - \bar{\alpha}_{t - 1})}{1 - \bar{\alpha}_t}, 
+                                                               \frac{(1 - \bar{\alpha}_{t - 1})\beta_{t}}{1 - \bar{\alpha}_t} 
+        """
         self.posterior_variance = self.betas * (1 - self.alphas_cumprod_prev) / (1.0 - self.alphas_cumprod)
 
         # variance of the first step is 0, hence skip 
@@ -359,7 +404,6 @@ class GaussianDiffusion(object):
         :return : 
             reconstruction of gaussian noise 
         """
-
         return (
             extract_into_tensor(self.sqrt_recip_alphas_cumprod, timesteps, x_t.shape) * x_t - pred_x_start
         ) / extract_into_tensor(self.sqrt_recipm1_alphas_cumprod, timesteps, x_t.shape)
@@ -492,44 +536,50 @@ class GaussianDiffusion(object):
 
 
     def condition_mean(self, cond_fn, p_mean_var, x, time_index, model_kwargs = None):
-        """
-        Compute the mean for the previous step, given a cond_fn that computes the gradient 
-        of a conditional log probability with respect to x. In particular, compute the score 
-        value grad(log(p(y | x))) and we want to condition on y.
-        """
+        """        
+        As shown in the papers, we are going to estimate the term log(p(x |y)), 
+        which by Bayesian, \propto log(p(y | x)) + log(p(x))
 
-        gradient = cond_fn(x, self.scale_timesteps(time_index), **model_kwargs)
-        new_mean = (
-            p_mean_var['mean'].float() + p_mean_var['variance'] * gradient.float()
-        )
+        By the assumption that the curvature of log(p(y | x)) is low, hence we can use first 
+        order Taylor approximation to approximate, log(p(y | x)) at x = \mu. After a few algebraic, 
+        steps, we can show that log(p(x | y)) is proportional to a Gaussian distribution  
+        \mathcal{N}(\mu + \Sigma z | \Sigma), where z is the score functiom of p(y | x) evaluated 
+        at \mu  
+        """
+        gradient = cond_fn(x, self.scale_timesteps(time_index), **model_kwargs)   
+        new_mean = p_mean_var['mean'].float() + p_mean_var['variance'] * gradient.float()
         return new_mean
     
     def condition_score(self, cond_fn, p_mean_var, x, time_index, model_kwargs = None):
         """
-        Compute what the p_mean_variance output would have been, should the
-        model's score function be conditioned by cond_fn.
+        The conditional sampling strategy comes from the application of Tweedie formula, which states that 
+         \nabla_{x_t} \log p(x_t) = -\frac{1}{\sqrt{1 - \bar{\alpha}}_t} \epsilon(x_t, t). 
 
-        See condition_mean() for details on cond_fn.
+        for distribution p from Exponential Family distribution. 
 
-        Unlike condition_mean(), this instead uses the conditioning strategy
-        from Song et al (2020).
+        Thus using the fact that 
+
+        \nabla_{x_t} \log p(x_t | y) \propto \nabla_{x_t} \log(y | x_t) + \nabla_{x_t} \log p(x_t)
+        By applying Tweedie formual, we can rewrite this as    
+
+        \tilde{\epsilon}(x_t, t) = {\epsilon}(x_t, t) - \sqrt{1 - \bar{\alpha}_t} \nabla_{x_t} \log (y | x_t)
+
         """
 
         alpha_bar = extract_into_tensor(self.alphas_cumprod, time_index, x.shape)
 
-        eps = self.predict_eps_from_x0(x, time_index, p_mean_var['pred_x0'])
-        eps = eps - (1 - alpha_bar).sqrt() * cond_fn(x, self.scale_timesteps(time_index), **model_kwargs)
+        eps = self.predict_eps_from_x0(x, time_index, p_mean_var['pred_x0']) # get predicted epsilon
+        eps = eps - (1 - alpha_bar).sqrt() * cond_fn(x, self.scale_timesteps(time_index), **model_kwargs) # predicted noise of p(x_t | y)
 
         out = p_mean_var.copy()
-        out['pred_x0'] = self.predict_x0_from_eps(x_t = x, time_index = time_index, eps = eps) 
+        out['pred_x0'] = self.predict_x0_from_eps(x_t = x, time_index = time_index, eps = eps) # construct x_0 from guided eps
         out['mean'], _, _ = self.q_posterior_mean_variance(
             x_0 = out['pred_x0'], x_t = x, time_index = time_index
-        )
+        ) # get reverse distribution mean. 
         return out 
     
 
-    
-    def p_sample(
+    def ddpm_sample(
         self, 
         model, 
         input_x,  
@@ -577,7 +627,7 @@ class GaussianDiffusion(object):
             'noise_to_add' : noise_to_add, 
         }
     
-    def p_sample_loop_progressive(
+    def ddpm_sample_loop_progressive(
         self, 
         model, 
         shape, 
@@ -617,10 +667,10 @@ class GaussianDiffusion(object):
         indices = list(range(self.num_timesteps))[::-1]
 
         # Denoising from a given time steps
-        for i in range(indices):
+        for i in indices:
             timesteps = torch.tensor([i] * shape[0], device = device)
             with torch.no_grad():
-                out = self.p_sample(
+                out = self.ddpm_sample(
                     model         = model, 
                     input_x       = inp, 
                     timesteps     = timesteps, 
@@ -634,7 +684,7 @@ class GaussianDiffusion(object):
 
         
 
-    def p_sample_loop(
+    def ddpm_sample_loop(
         self, 
         model, 
         shape, 
@@ -664,7 +714,8 @@ class GaussianDiffusion(object):
              a non-differentiable batch of samples   
         """
         final = None 
-        for ind, sample in enumerate(self.p_sample_loop_progressive(
+        intermediate_samples = [] 
+        for ind, sample in enumerate(self.ddpm_sample_loop_progressive(
             model         = model, 
             shape         = shape, 
             noise         = noise, 
@@ -677,7 +728,8 @@ class GaussianDiffusion(object):
             if max_step != -1 and ind == max_step : 
                 break
             final = sample 
-        return final 
+            intermediate_samples.append(sample)
+        return final, intermediate_samples
     
     
     def ddim_sample(
@@ -715,8 +767,8 @@ class GaussianDiffusion(object):
 
         if cond_fn is not None : 
             out = self.condition_score(cond_fn, out, input_x, timesteps, model_kwargs = model_kwargs)
-        
-        eps = self.predict_eps_from_x0(input_x, self.alphas_cumprod, out['pred_x0']) # construct epsilon from predicted $x_0$
+    
+        eps = self.predict_eps_from_x0(input_x, timesteps, out['pred_x0']) # construct epsilon from predicted $x_0$
 
         alpha_bar      = extract_into_tensor(self.alphas_cumprod,       timesteps, input_x.shape) # \bar{\alpha_{t}} 
         alpha_bar_prev = extract_into_tensor(self.alphas_cumprod_prev,  timesteps, input_x.shape) # \bar{\alpha_{t - 1}}
@@ -734,7 +786,7 @@ class GaussianDiffusion(object):
         noise = torch.randn_like(input_x) * self.noise_stdev
         mean_pred = out['pred_x0'] * torch.sqrt(alpha_bar_prev) + torch.sqrt(1 - alpha_bar_prev - sigma ** 2) * eps 
         
-        nonzero_mask = (timesteps != 0).float().view(-1, *([1] * (len(timesteps.shape) - 1)))
+        nonzero_mask = (timesteps != 0).float().view(-1, *([1] * (len(input_x.shape) - 1)))
 
         sample = mean_pred + nonzero_mask * sigma * noise 
 
@@ -853,6 +905,7 @@ class GaussianDiffusion(object):
         Generate samples from model using DDIM
         """
         final = None 
+        intermediate_samples = []
         for sample in self.ddim_sample_loop_progressive(
             model          = model, 
             shape          = shape,
@@ -865,7 +918,8 @@ class GaussianDiffusion(object):
             eta            = eta,  
         ):
             final = sample 
-        return final 
+            intermediate_samples.append(sample)
+        return final, intermediate_samples
     
 
 
@@ -898,7 +952,7 @@ class GaussianDiffusion(object):
         # Approximated posterior param using Neural Networks
         out = self.p_mean_variance(
             model         = model, 
-            x_t           = x_t, 
+            input_x       = x_t, 
             timesteps     = timesteps,
             clip_denoised = clip_denoised,
             model_kwargs  = model_kwargs,   
@@ -1025,10 +1079,10 @@ class GaussianDiffusion(object):
         if model_kwargs is None: 
             model_kwargs = {}
         if noise is None : 
-            noise = torch.rand_like(x_start)
+            noise = torch.randn_like(x_start)
         
         # sample $x_{t}$ using reparameterization trick 
-        x_t = self.q_sample(x_start = x_start, time_index = timesteps, noise = noise) 
+        x_t = self.q_sample(x_start = x_start, timesteps = timesteps, gaussian_noise = noise) 
 
         results = {}
 

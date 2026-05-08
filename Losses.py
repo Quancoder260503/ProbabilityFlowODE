@@ -15,18 +15,18 @@ def normal_kl(mean1, logvar1, mean2, logvar2):
     """
     tensor = None 
     for obj in (mean1, logvar1, mean2, logvar2):
-        if isinstance(obj, torch.tensor):
+        if isinstance(obj, torch.Tensor):
             tensor = obj
             break 
     assert tensor is not None, "at least one argument must be a tensor" 
-    logvar1, logvar2 = [x if isinstance(x, torch.tensor) else torch.tensor(x).to(tensor) for x in (logvar1, logvar2)]
+    logvar1, logvar2 = [x if isinstance(x, torch.Tensor) else torch.tensor(x).to(tensor) for x in (logvar1, logvar2)]
 
     return 0.5 * (
         -1.0  
         + logvar2 
         - logvar1  
         + torch.exp(logvar1 - logvar2)  
-        + ((mean1 - mean2) ** 2) * torch.tensor(-logvar2)
+        + ((mean1 - mean2) ** 2) * (-logvar2)
     )
 
 
@@ -46,7 +46,7 @@ def continuous_gaussian_log_likelihood(x, *, means, log_scales):
     log_probs = torch.distributions.Normal(torch.zeros_like(x), torch.ones_like(x)).log_prob(normalized_x)
     return log_probs 
 
-def discretized_gaussian_log_likelihood(x, *, means, log_scales):
+def discretized_gaussian_log_likelihood(x, means, log_scales):
     """
     Compute the log-likelihood of a Gaussian distribution discretizing to a
     given image.

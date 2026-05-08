@@ -1,8 +1,3 @@
-"""
-Reimplemented from 
-https://github.com/idiap/potr/blob/1e194130cd012d3c9a6137052f402e6f7fb5b71b/utils/PositionEncodings.py#L109
-"""
-
 import math 
 import numpy as np 
 import matplotlib.pyplot as plt
