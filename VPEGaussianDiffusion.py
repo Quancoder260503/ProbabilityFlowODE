@@ -1,0 +1,792 @@
+import os
+import math
+import time
+import copy
+from abc import ABC, abstractmethod
+import numpy as np
+import torch
+import torch.nn.functional as F
+import torchvision.transforms as transforms
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+import seaborn as sns
+from einops import reduce
+import torch.autograd as autograd
+from GaussianDiffusion import *
+
+'''
+Variance Preserving and Variance Exploding Diffusion as in (Yang Song et al 2021 Generative Modeling by Solving SDE)
+'''
+
+class VPEGaussianDiffusion(GaussianDiffusion):
+
+  # Defaults, overwritten after construction (e.g. by the Runner, or with the std of the toy data) :
+  #   sigma_data    : std of the data, a 1-element tensor (images) or a (1, D) tensor with one value per dimension (toy 2D data)
+  #   c_noise_scale : the network gets c_noise * c_noise_scale as its time input, 1000 for the image Unet, 1 for the toy MLP
+  sigma_data = torch.tensor([[0.5]])
+  c_noise_scale = 1.
+
+  # The objective computation as in EDM (https://arxiv.org/pdf/2206.00364)
+  def euclidating_regression(self, model, x_start, timesteps, gaussian_noise):
+    """
+    Placeholder for the EDM training objective (the Runner computes it in edm_loss for now).
+    :param model : the network
+    :param x_start : clean data
+    :param timesteps : noise levels
+    :param gaussian_noise : the noise added to x_start
+    :return : None (not implemented)
+    """
+    pass
+
+  def get_sigma_data(self, x_dim, device):
+    """
+    sigma_data reshaped so it broadcasts against the data.
+    :param x_dim : number of dimensions of the data, 2 for (B, D), 4 for (B, C, H, W)
+    :param device : device of the returned tensor
+    :return : float32 tensor of shape (1,) * x_dim if sigma_data has one value, (1, D) for (B, D) data, 
+              or (1, C, 1, 1) for one value per channel of images
+    """
+    sigma_data = torch.as_tensor(self.sigma_data, dtype = torch.float32, device = device).reshape(-1)
+    if sigma_data.numel() == 1:
+      return sigma_data.view((1,) * x_dim)
+    return sigma_data.view((1, -1) + (1,) * (x_dim - 2))
+
+  @torch.no_grad()
+  def get_edm_out(self, model, x_in, noise_in, condition = None):
+    """
+    EDM denoiser D(x; sigma) = c_skip * x + c_out * F(c_in * x, c_noise), x = x_0 + sigma * eps
+    Works for toy data (B, D) and images (B, C, H, W). Runs without gradients, so it is for sampling only : 
+    training must call the network itself (as the Runner's edm_loss does).
+    :param model : the network F, called through model_output (so cfg_scale applies when a condition is given)
+    :param x_in : noisy data x, tensor of shape (B, D) or (B, C, H, W)
+    :param noise_in : sigma, a python float or a tensor with 1 or B entries
+    :param condition : optional condition passed to the network
+    :return : (D(x; sigma), raw network output F), both with the shape of x_in
+    """
+    batch_size = x_in.shape[0]
+    sigma = torch.as_tensor(noise_in, dtype = torch.float32, device = x_in.device).reshape(-1)
+    sigma = sigma.expand(batch_size) if sigma.numel() == 1 else sigma   # (B,)
+    sigma_x = sigma.view((batch_size,) + (1,) * (x_in.dim() - 1))         # (B, 1) or (B, 1, 1, 1)
+    sigma_data = self.get_sigma_data(
+      x_dim = x_in.dim(), 
+      device = x_in.device,
+    )
+
+    c_in = 1 / torch.sqrt(sigma_x ** 2 + sigma_data ** 2)
+    c_out = (sigma_x * sigma_data) / torch.sqrt(sigma_x ** 2 + sigma_data ** 2)
+    c_skip = sigma_data ** 2 / (sigma_x ** 2 + sigma_data ** 2)
+    # toy (B, D) models take a (B, 1) time input, the image Unet takes a (B,) one
+    c_noise = 0.25 * torch.log(sigma_x if x_in.dim() == 2 else sigma) * self.c_noise_scale
+    out = self.model_output(
+      model, 
+      c_in * x_in.float(), 
+      c_noise, 
+      condition,
+    )
+    return c_skip * x_in + c_out * out, out 
+
+  def get_sigma_schedule(
+    self, 
+    num_diffusion_steps, 
+    discretization = 'edm', 
+    schedule = 'linear', 
+    scaling = 'none', 
+    sigma_min = None, 
+    sigma_max = None, 
+    epsilon_s = 1e-3, 
+    rho = 7., 
+  ):
+    """
+    Noise levels and time functions of Table 1 in Karras et al 2022, shared by variance_sampler and fast_variance_sampler.
+    :param num_diffusion_steps : number of noise levels N
+    :param discretization : 'vp', 've' or 'edm', how the noise levels sigma_i are spaced
+    :param schedule : sigma(t), 'vp', 've' or 'linear' (sigma(t) = t)
+    :param scaling : s(t), 'vp' (s(t) = 1 / sqrt(1 + sigma(t)^2)) or 'none'
+    :param sigma_min : smallest noise level, None = the default of the discretization
+    :param sigma_max : largest noise level, None = the default of the discretization
+    :param epsilon_s : smallest t of the vp discretization
+    :param rho : exponent of the edm discretization
+    :return : dict with 
+                sigma_steps (float64 tensor (N,), decreasing from sigma_max to sigma_min), 
+                sigma_min, sigma_max (floats), 
+                sigma, sigma_prime, sigma_inv, s, s_prime (functions of t)
+    """
+    assert discretization in ['vp', 've', 'edm']
+    assert schedule in ['vp', 've', 'linear']
+    assert scaling in ['vp', 'none']
+    as_t = lambda t : torch.as_tensor(t, dtype = torch.float64)
+
+    vp_sigma = lambda beta_dist, beta_min : lambda t : (torch.exp(0.5 * beta_dist * as_t(t) ** 2 + beta_min * as_t(t)) - 1).sqrt()
+    vp_sigma_prime = lambda beta_dist, beta_min : lambda t : 0.5 * (beta_dist * as_t(t) + beta_min) * (vp_sigma(beta_dist, beta_min)(t) ** 2 + 1) / vp_sigma(beta_dist, beta_min)(t)
+    vp_sigma_inv = lambda beta_dist, beta_min : lambda sigma : ((beta_min ** 2 + 2 * beta_dist * (as_t(sigma) ** 2 + 1).log()).sqrt() - beta_min) / beta_dist
+
+    ve_sigma = lambda t : as_t(t).sqrt()
+    ve_sigma_prime = lambda t : 0.5 / as_t(t).sqrt()
+    ve_sigma_inv = lambda sigma : as_t(sigma) ** 2
+
+    if sigma_min is None:
+      vp_def = float(vp_sigma(beta_dist = 19.9, beta_min = 0.1)(t = epsilon_s))
+      sigma_min = {'vp' : vp_def, 've' : 0.02, 'edm' : 0.002}[discretization]
+    if sigma_max is None:
+      vp_def = float(vp_sigma(beta_dist = 19.9, beta_min = 0.1)(t = 1.))
+      sigma_max = {'vp' : vp_def, 've' : 100., 'edm' : 80.}[discretization]
+
+    # beta_d and beta_min chosen so that sigma(epsilon_s) = sigma_min and sigma(1) = sigma_max
+    beta_dist = 2 * (np.log(sigma_min ** 2 + 1) / epsilon_s - np.log(sigma_max ** 2 + 1)) / (epsilon_s - 1)
+    beta_min = np.log(sigma_max ** 2 + 1) - 0.5 * beta_dist
+
+    # sigma_i, decreasing from sigma_max to sigma_min
+    step_indices = torch.arange(num_diffusion_steps, dtype = torch.float64)
+    last = max(num_diffusion_steps - 1, 1)
+    if discretization == 'vp':
+      orig_t_steps = 1 + step_indices / last * (epsilon_s - 1)
+      sigma_steps = vp_sigma(beta_dist, beta_min)(orig_t_steps)
+    elif discretization == 've':
+      orig_t_steps = (sigma_max ** 2) * ((sigma_min ** 2 / sigma_max ** 2) ** (step_indices / last))
+      sigma_steps = ve_sigma(orig_t_steps)
+    else:
+      sigma_steps = (sigma_max ** (1 / rho) + step_indices / last * (sigma_min ** (1 / rho) - sigma_max ** (1 / rho))) ** rho
+
+    # noise schedule sigma(t)
+    if schedule == 'vp':
+      sigma = vp_sigma(beta_dist, beta_min)
+      sigma_prime = vp_sigma_prime(beta_dist, beta_min)
+      sigma_inv = vp_sigma_inv(beta_dist, beta_min)
+    elif schedule == 've':
+      sigma = ve_sigma
+      sigma_prime = ve_sigma_prime
+      sigma_inv = ve_sigma_inv
+    else:
+      sigma = lambda t : as_t(t)
+      sigma_prime = lambda t : 1.
+      sigma_inv = lambda sigma : as_t(sigma)
+
+    # scaling schedule s(t)
+    if scaling == 'vp':
+      s = lambda t : 1 / (1 + sigma(t) ** 2).sqrt()
+      s_prime = lambda t : -sigma(t) * sigma_prime(t) * (s(t) ** 3)
+    else:
+      s = lambda t : 1.
+      s_prime = lambda t : 0.
+
+    return dict(
+      sigma_steps = sigma_steps, 
+      sigma_min = sigma_min, 
+      sigma_max = sigma_max, 
+      sigma = sigma, 
+      sigma_prime = sigma_prime, 
+      sigma_inv = sigma_inv, 
+      s = s, 
+      s_prime = s_prime,
+    )
+
+  """
+  VP & VE sampler based on EDM (Algorithm 1 / Table 1 of Karras et al 2022)
+    discretization : 'vp', 've' or 'edm' (rho = 7)
+    schedule : 'vp', 've' or 'linear' (sigma(t) = t)
+    scaling  : 'vp' (s(t) = 1 / sqrt(1 + sigma(t)^2)) or 'none'
+  """
+  @torch.no_grad()
+  def variance_sampler(
+    self,
+    model,
+    shape,
+    num_diffusion_steps,
+    device = 'cuda',
+    solver_order = 2,
+    discretization = 'edm',
+    schedule = 'linear',
+    scaling = 'none',
+    sigma_min = None,
+    sigma_max = None,
+    epsilon_s = 1e-3,
+    rho = 7.,
+    condition = None,
+    gaussian_noise = None,
+  ):
+    """
+    Deterministic Euler / Heun sampler of the probability flow ODE,
+      dx/dt = (sigma'/sigma + s'/s) x - (sigma' s / sigma) D(x / s; sigma)
+    :param model : the network
+    :param shape : shape of the samples, (B, D) or (B, C, H, W)
+    :param num_diffusion_steps : number of noise levels N
+    :param device : where to sample
+    :param solver_order : 1 (Euler) or 2 (Heun)
+    :param discretization : 'vp', 've' or 'edm'
+    :param schedule : 'vp', 've' or 'linear'
+    :param scaling : 'vp' or 'none'
+    :param sigma_min : smallest noise level, None = the default of the discretization
+    :param sigma_max : largest noise level, None = the default of the discretization
+    :param epsilon_s : smallest t of the vp discretization
+    :param rho : exponent of the edm discretization
+    :param condition : optional condition passed to the network
+    :param gaussian_noise : optional N(0, I) noise of shape `shape` to start from (e.g. to compare samplers on the same noise), 
+                            None = drawn here
+    :return : (samples of shape `shape`, trajectories of shape [N + 1, *shape] from noise to data)
+    """
+    assert solver_order in [1, 2]
+    schedule_fns = self.get_sigma_schedule(
+      num_diffusion_steps = num_diffusion_steps, 
+      discretization = discretization, 
+      schedule = schedule, 
+      scaling = scaling, 
+      sigma_min = sigma_min, 
+      sigma_max = sigma_max, 
+      epsilon_s = epsilon_s, 
+      rho = rho, 
+    )
+    sigma, sigma_prime, sigma_inv = schedule_fns['sigma'], schedule_fns['sigma_prime'], schedule_fns['sigma_inv']
+    s, s_prime = schedule_fns['s'], schedule_fns['s_prime']
+
+    time_steps = sigma_inv(schedule_fns['sigma_steps'])
+    time_steps = torch.cat([time_steps, torch.zeros_like(time_steps[:1])]) # t_N = 0
+
+    def drift(x, t):
+      """
+      :param x : current sample
+      :param t : current time
+      :return : dx/dt, same shape as x
+      """
+      D = self.get_edm_out(
+        model, 
+        (x / float(s(t))).float(), 
+        float(sigma(t)), 
+        condition,
+      )[0]
+      return (float(sigma_prime(t) / sigma(t)) + float(s_prime(t) / s(t))) * x - float(sigma_prime(t) * s(t) / sigma(t)) * D
+
+    if gaussian_noise is None:
+      gaussian_noise = torch.randn(shape, device = device)
+    x_next = gaussian_noise.to(device) * float(sigma(time_steps[0])) * float(s(time_steps[0]))
+    trajectories = [x_next]
+    for i, (t_curr, t_next) in enumerate(zip(time_steps[:-1], time_steps[1:])):
+      x_curr = x_next
+      h = float(t_next - t_curr)
+      d_i = drift(x_curr, t_curr)
+      x_next = x_curr + h * d_i
+      if solver_order == 2 and i < num_diffusion_steps - 1: # Heun correction, skipped on the last step to t = 0
+        x_next = x_curr + h * (0.5 * d_i + 0.5 * drift(x_next, t_next))
+      trajectories.append(x_next)
+
+    return x_next, torch.stack(trajectories, dim = 0)
+    
+  def get_radian_noise_scale(self, sigma_min, sigma_max, num_diffusion_steps, device):
+    """
+    Noise levels spaced uniformly in omega = arctan(sigma / sigma_data), with sigma_data averaged over dimensions.
+    :param sigma_min : smallest noise level
+    :param sigma_max : largest noise level
+    :param num_diffusion_steps : number of noise levels N
+    :param device : device of the returned tensor
+    :return : float64 tensor of shape (N,), decreasing from sigma_max to sigma_min
+    """
+    sd = float(torch.as_tensor(self.sigma_data, dtype = torch.float64).mean())
+    w = torch.linspace(
+      math.atan(sigma_max / sd), 
+      math.atan(sigma_min / sd), 
+      num_diffusion_steps, 
+      dtype = torch.float64,
+    )
+    return (torch.tan(w) * sd).to(device)
+
+  @torch.no_grad() 
+  def fast_variance_sampler( 
+    self,
+    model,
+    shape, 
+    num_diffusion_steps, 
+    device = 'cuda', 
+    solver_order = 2,
+    radian_space = True, 
+    discretization = 'edm',
+    schedule = 'linear',
+    scaling = 'none',
+    sigma_min = None,
+    sigma_max = None,
+    epsilon_s = 1e-3,
+    rho = 7.,
+    condition = None,
+    gaussian_noise = None,
+  ): 
+    """
+    Runge-Kutta sampler in omega space. With z = x / phi(sigma), phi(sigma) = sqrt(sigma^2 + sigma_data^2) and 
+    omega = arctan(sigma / sigma_data), the probability flow ODE becomes dz/domega = -F(c_in * x, c_noise), 
+    which is close to linear, so few steps are enough.
+    :param model : the network
+    :param shape : shape of the samples, (B, D) or (B, C, H, W)
+    :param num_diffusion_steps : number of noise levels N
+    :param device : where to sample
+    :param solver_order : 1 to 4, order of the explicit Runge-Kutta method (RK_TABLEAUS)
+    :param radian_space : space the noise levels uniformly in omega instead of with the discretization
+    :param discretization : 'vp', 've' or 'edm'
+    :param schedule : 'vp', 've' or 'linear'
+    :param scaling : 'vp' or 'none', only applied to the returned trajectory
+    :param sigma_min : smallest noise level, None = the default of the discretization
+    :param sigma_max : largest noise level, None = the default of the discretization
+    :param epsilon_s : smallest t of the vp discretization
+    :param rho : exponent of the edm discretization
+    :param condition : optional condition passed to the network
+    :param gaussian_noise : optional N(0, I) noise of shape `shape` to start from, None = drawn here
+    :return : (samples of shape `shape`, trajectories of shape [N + 1, *shape] from noise to data)
+    """
+    if solver_order not in self.RK_TABLEAUS:
+      raise NotImplementedError('Order higher than 4 is inefficient, the trade off for having fewer sampling steps is not actually worth it')
+    schedule_fns = self.get_sigma_schedule(
+      num_diffusion_steps = num_diffusion_steps, 
+      discretization = discretization, 
+      schedule = schedule, 
+      scaling = scaling, 
+      sigma_min = sigma_min, 
+      sigma_max = sigma_max, 
+      epsilon_s = epsilon_s, 
+      rho = rho, 
+    )
+    sigma, sigma_inv, s = schedule_fns['sigma'], schedule_fns['sigma_inv'], schedule_fns['s']
+
+    if radian_space: 
+      sigma_steps = self.get_radian_noise_scale(
+        sigma_min = schedule_fns['sigma_min'], 
+        sigma_max = schedule_fns['sigma_max'], 
+        num_diffusion_steps = num_diffusion_steps, 
+        device = 'cpu', 
+      ) 
+    else : 
+      sigma_steps = schedule_fns['sigma_steps']
+
+    time_steps = sigma_inv(sigma_steps)
+    time_steps = torch.cat([time_steps, torch.zeros_like(time_steps[:1])]) # t_N = 0
+
+    def drift(x, sigma_t, condition):
+      """
+      :param x : current sample, in x space (not z)
+      :param sigma_t : current noise level, a float
+      :param condition : optional condition passed to the network
+      :return : dz/domega = -F, same shape as x
+      """
+      return -self.get_edm_out(
+        model, 
+        x.float(), 
+        float(sigma_t), 
+        condition,
+      )[1]
+
+    # sigma_data per dimension (toy data) or a single value (images); the stage noise levels use their mean
+    sigma_data = self.get_sigma_data(
+      x_dim = len(shape), 
+      device = device,
+    ).double()
+    sigma_data_ref = float(sigma_data.mean())                    
+    omega_fn = lambda sigma_t : torch.atan(sigma_t / sigma_data)    
+    phi_fn = lambda sigma_t : torch.sqrt(sigma_t ** 2 + sigma_data ** 2)
+
+    c, A, b = self.RK_TABLEAUS[solver_order]
+
+    sigma_start = float(sigma(time_steps[0]))
+    if gaussian_noise is None:
+      gaussian_noise = torch.randn(shape, device = device)
+    z = gaussian_noise.to(device).double() * sigma_start / phi_fn(sigma_start)
+    trajectories = [(z * phi_fn(sigma_start) * float(s(time_steps[0]))).float()]
+
+    for i in range(num_diffusion_steps):
+      t, t_next = time_steps[i], time_steps[i + 1]
+      sigma_t, sigma_t_next = float(sigma(t)), float(sigma(t_next))
+      d_omega = omega_fn(sigma_t_next) - omega_fn(sigma_t)         
+      omega_t_ref = math.atan(sigma_t / sigma_data_ref)
+      d_omega_ref = math.atan(sigma_t_next / sigma_data_ref) - omega_t_ref
+      c_i, A_i, b_i_ = (c, A, b) if i < num_diffusion_steps - 1 else self.RK_TABLEAUS[1]
+      ks = []
+      for stage in range(len(c_i)):
+        z_stage = z
+        for j, a_ij in enumerate(A_i[stage]):
+          if a_ij != 0.:
+            z_stage = z_stage + d_omega * a_ij * ks[j]
+        sigma_stage = math.tan(omega_t_ref + c_i[stage] * d_omega_ref) * sigma_data_ref
+        ks.append(drift(z_stage * phi_fn(sigma_stage), sigma_stage, condition).double())
+      z = z + d_omega * sum(b_i * k_i for b_i, k_i in zip(b_i_, ks) if b_i != 0.)
+      trajectories.append((z * phi_fn(sigma_t_next) * float(s(t_next))).float())
+
+    x = trajectories[-1]
+    return x, torch.stack(trajectories, dim = 0)
+
+  '''
+  ===============================================
+    Variance Exploding (continuous time, t in [eps, 1])
+  ===============================================
+  '''
+  def ve_alpha_sigma(
+    self,
+    t,
+    broadcast_shape,
+    log_sigma_min,
+    log_sigma_max,
+  ):
+    """
+    For variance exploding the drift f(x, t) is 0, so the exponent of the mean scale is 0 and alpha_t = 1, 
+      x_t = x_0 + sigma_t * z,  log_sigma_t = log_sigma_min * (1 - t) + log_sigma_max * t
+    :param t : (B, ) float tensor in [0, 1]
+    :param broadcast_shape : shape of the data, e.g. (B, D) or (B, C, H, W)
+    :param log_sigma_min : log of the smallest noise level (t = 0)
+    :param log_sigma_max : log of the largest noise level (t = 1)
+    :return : (alpha_t = 1, sigma_t) each broadcast to broadcast_shape
+    """
+    log_sigma_t = (1 - t.double()) * log_sigma_min + log_sigma_max * t.double()
+    sigma_t = log_sigma_t.exp()
+    sigma_t = sigma_t.float().view((-1,) + (1,) * (len(broadcast_shape) - 1)).expand(broadcast_shape)
+    alpha_t = torch.ones_like(sigma_t)
+    return alpha_t, sigma_t
+
+  def ve_sample(
+    self,
+    x_data,
+    timesteps,
+    log_sigma_min,
+    log_sigma_max,
+  ):
+    """
+    Sample from q(x_t | x_0) = N(x_0, sigma_t^2 * I) for continuous t.
+    :param x_data : clean data
+    :param timesteps : (B, ) float tensor in [eps, 1]
+    :param log_sigma_min : log of the smallest noise level (t = 0)
+    :param log_sigma_max : log of the largest noise level (t = 1)
+    :return : (x_t, noise), each with the shape of x_data
+    """
+    _, sigma_t = self.ve_alpha_sigma(
+      timesteps,
+      x_data.shape,
+      log_sigma_min,
+      log_sigma_max,
+    )
+    noise = torch.randn_like(x_data)
+    return x_data + sigma_t * noise, noise
+
+  def ve_v_field(
+    self,
+    model,
+    x_in,
+    t_in,
+    log_sigma_min,
+    log_sigma_max,
+    condition = None,
+    clip = False,
+    lower_clip = None,
+    upper_clip = None,
+  ):
+    """
+    Probability flow ODE drift for variance exploding, f = 0 and g(t)^2 = d sigma_t^2 / dt = 2 * (log_sigma_max - log_sigma_min) * sigma_t^2, 
+    dx/dt = -0.5 * g(t)^2 * s(x, t) = -(log_sigma_max - log_sigma_min) * sigma_t^2 * s(x, t) = (log_sigma_max - log_sigma_min) * sigma_t * eps
+    :param model : the network, called with t * 1000 as in training
+    :param x_in : current sample
+    :param t_in : (B, ) float tensor in [eps, 1]
+    :param log_sigma_min : log of the smallest noise level (t = 0)
+    :param log_sigma_max : log of the largest noise level (t = 1)
+    :param condition : optional condition passed to the network
+    :param clip : clip the predicted x_0 to [lower_clip, upper_clip]
+    :param lower_clip : lower bound of the clipping
+    :param upper_clip : upper bound of the clipping
+    :return : dx/dt, same shape as x_in
+    """
+    alpha_t, sigma_t = self.ve_alpha_sigma(
+      t_in,
+      x_in.shape,
+      log_sigma_min,
+      log_sigma_max,
+    )
+    out = self.model_output(
+      model,
+      x_in,
+      t_in.float() * 1000.,
+      condition,
+    )   # same time scaling as training
+    eps, _ = self.predict_eps_x0(
+      out,
+      x_in,
+      alpha_t,
+      sigma_t,
+      clip,
+      lower_clip,
+      upper_clip,
+    )
+    return (log_sigma_max - log_sigma_min) * sigma_t * eps
+
+  @torch.no_grad()
+  def ve_sampling(
+    self,
+    model,
+    shape,
+    log_sigma_min,
+    log_sigma_max,
+    condition = None,
+    num_sampling_steps = 20,
+    device = 'cuda',
+    order = 2,
+    epsilon_t = 1e-3,
+    clipping = False,
+    lower_clip = -20.,
+    upper_clip = 20.,
+    denoise_final = True,
+  ):
+    """
+    Fixed-step Runge-Kutta solver for the VE probability flow ODE, from t = 1 (x ~ N(0, sigma_max^2 I)) down to t = epsilon_t.
+    :param model : the network, predicting what self.obj says (eps, score_fn or x_data)
+    :param shape : shape of the samples
+    :param log_sigma_min : log of the smallest noise level (t = 0)
+    :param log_sigma_max : log of the largest noise level (t = 1)
+    :param condition : optional condition passed to the network
+    :param num_sampling_steps : number of solver steps
+    :param device : where to sample
+    :param order : 1 to 4, order of the explicit Runge-Kutta method (RK_TABLEAUS)
+    :param epsilon_t : the solver stops at t = epsilon_t
+    :param clipping : clip the predicted x_0 while sampling
+    :param lower_clip : lower bound of the clipping
+    :param upper_clip : upper bound of the clipping
+    :param denoise_final : replace the last sample by the predicted x_0 at t = epsilon_t
+    :return : (samples of shape `shape`, trajectories of shape [num_steps + 1 (+1 if denoise_final), *shape]), noise to data
+    """
+    if order not in self.RK_TABLEAUS:
+      raise NotImplementedError('Order higher than 4 is inefficient, the trade off for having fewer sampling steps is not actually worth it')
+    c, A, b = self.RK_TABLEAUS[order]
+
+    timesteps = torch.linspace(1., epsilon_t, num_sampling_steps + 1, device = device, dtype = torch.float64)
+    x = math.exp(log_sigma_max) * torch.randn(shape, device = device) # p_1 ~ N(0, sigma_max^2 I)
+    trajectories = [x]
+    for i in range(num_sampling_steps):
+      t, t_next = timesteps[i], timesteps[i + 1]
+      dt = float(t_next - t) # negative : we go backwards in time
+      c_i, A_i, b_i_ = (c, A, b) if i < num_sampling_steps - 1 else self.RK_TABLEAUS[1]
+      ks = []
+      for stage in range(len(c_i)):
+        x_stage = x
+        for j, a_ij in enumerate(A_i[stage]):
+          if a_ij != 0.:
+            x_stage = x_stage + dt * a_ij * ks[j]
+        t_stage = torch.full((shape[0], ), float(t + c_i[stage] * dt), device = device, dtype = torch.float64)
+        ks.append(self.ve_v_field(
+          model,
+          x_stage,
+          t_stage,
+          log_sigma_min,
+          log_sigma_max,
+          condition,
+          clipping,
+          lower_clip,
+          upper_clip,
+        ))
+      x = x + dt * sum(b_i * k_i for b_i, k_i in zip(b_i_, ks) if b_i != 0.)
+      trajectories.append(x)
+
+    if denoise_final:
+      t0 = torch.full((shape[0], ), epsilon_t, device = device, dtype = torch.float64)
+      alpha_0, sigma_0 = self.ve_alpha_sigma(
+        t0,
+        shape,
+        log_sigma_min,
+        log_sigma_max,
+      )
+      out = self.model_output(
+        model,
+        x,
+        t0.float() * 1000.,
+        condition,
+      )
+      _, x = self.predict_eps_x0(
+        out,
+        x,
+        alpha_0,
+        sigma_0,
+        clipping,
+        lower_clip,
+        upper_clip,
+      )
+      trajectories.append(x)
+    return x, torch.stack(trajectories, dim = 0)
+
+  '''
+  ===============================================
+    Variance Preserving (continuous time, t in [eps, 1])
+  ===============================================
+  '''
+  def vp_alpha_sigma(
+    self,
+    t,
+    broadcast_shape,
+    beta_min,
+    beta_dist,
+  ):
+    """
+    alpha_t = sqrt(alpha_bar(t)) = exp(-0.25 * beta_dist * t^2 - 0.5 * beta_min * t), sigma_t = sqrt(1 - alpha_t^2)
+    :param t : (B, ) float tensor in [0, 1]
+    :param broadcast_shape : shape of the data, e.g. (B, D) or (B, C, H, W)
+    :param beta_min : beta(0)
+    :param beta_dist : beta(1) - beta(0), beta(t) = beta_min + beta_dist * t
+    :return : (alpha_t, sigma_t) each broadcast to broadcast_shape
+    """
+    log_mean = -0.25 * t.double() ** 2 * beta_dist - 0.5 * t.double() * beta_min
+    alpha_t = log_mean.exp()
+    sigma_t = (-torch.expm1(2 * log_mean)).clamp(min = 1e-12).sqrt()
+    view = (-1,) + (1,) * (len(broadcast_shape) - 1)
+    return alpha_t.float().view(view).expand(broadcast_shape), sigma_t.float().view(view).expand(broadcast_shape)
+
+  def vp_sample(
+    self,
+    x_data,
+    timesteps,
+    beta_min,
+    beta_dist,
+  ):
+    """
+    Sample from q(x_t | x_0) = N(alpha_t * x_0, sigma_t^2 * I) for continuous t.
+    :param x_data : clean data
+    :param timesteps : (B, ) float tensor in [eps, 1]
+    :param beta_min : beta(0)
+    :param beta_dist : beta(1) - beta(0), beta(t) = beta_min + beta_dist * t
+    :return : (x_t, noise), each with the shape of x_data
+    """
+    alpha_t, sigma_t = self.vp_alpha_sigma(
+      timesteps,
+      x_data.shape,
+      beta_min,
+      beta_dist,
+    )
+    noise = torch.randn_like(x_data)
+    return alpha_t * x_data + sigma_t * noise, noise
+
+  def vp_v_field(
+    self,
+    model,
+    x_in,
+    t_in,
+    beta_min,
+    beta_dist,
+    condition = None,
+    clip = False,
+    lower_clip = None,
+    upper_clip = None,
+  ):
+    """
+    Probability flow ODE drift, dx/dt = -0.5 * beta(t) * (x + score), beta(t) = beta_min + beta_dist * t, t in [0, 1].
+    :param model : the network, called with t * 1000 as in training
+    :param x_in : current sample
+    :param t_in : (B, ) float tensor in [eps, 1]
+    :param beta_min : beta(0)
+    :param beta_dist : beta(1) - beta(0), beta(t) = beta_min + beta_dist * t
+    :param condition : optional condition passed to the network
+    :param clip : clip the predicted x_0 to [lower_clip, upper_clip]
+    :param lower_clip : lower bound of the clipping
+    :param upper_clip : upper bound of the clipping
+    :return : dx/dt, same shape as x_in
+    """
+    alpha_t, sigma_t = self.vp_alpha_sigma(
+      t_in,
+      x_in.shape,
+      beta_min,
+      beta_dist,
+    )
+    out = self.model_output(
+      model,
+      x_in,
+      t_in.float() * 1000.,
+      condition,
+    )   # same time scaling as training
+    eps, _ = self.predict_eps_x0(
+      out,
+      x_in,
+      alpha_t,
+      sigma_t,
+      clip,
+      lower_clip,
+      upper_clip,
+    )
+    score = -eps / sigma_t
+    beta_t = (beta_min + beta_dist * t_in.float()).view((-1,) + (1,) * (x_in.dim() - 1))
+    return -0.5 * beta_t * (x_in + score)
+
+  @torch.no_grad()
+  def vp_sampling(
+    self,
+    model,
+    shape,
+    beta_min,
+    beta_dist,
+    condition = None,
+    num_sampling_steps = 20,
+    device = 'cuda',
+    order = 2,
+    epsilon_t = 1e-3,
+    clipping = False,
+    lower_clip = -20.,
+    upper_clip = 20.,
+    denoise_final = True,
+  ):
+    """
+    Fixed-step Runge-Kutta solver for the VP probability flow ODE, from t = 1 (noise) down to t = epsilon_t.
+    :param model : the network, predicting what self.obj says (eps, score_fn or x_data)
+    :param shape : shape of the samples
+    :param beta_min : beta(0)
+    :param beta_dist : beta(1) - beta(0), beta(t) = beta_min + beta_dist * t
+    :param condition : optional condition passed to the network
+    :param num_sampling_steps : number of solver steps
+    :param device : where to sample
+    :param order : 1 to 4, order of the explicit Runge-Kutta method (RK_TABLEAUS)
+    :param epsilon_t : the solver stops at t = epsilon_t
+    :param clipping : clip the predicted x_0 while sampling
+    :param lower_clip : lower bound of the clipping
+    :param upper_clip : upper bound of the clipping
+    :param denoise_final : replace the last sample by the predicted x_0 at t = epsilon_t
+    :return : (samples of shape `shape`, trajectories of shape [num_steps + 1 (+1 if denoise_final), *shape]), noise to data
+    """
+    if order not in self.RK_TABLEAUS:
+      raise NotImplementedError('Order higher than 4 is inefficient, the trade off for having fewer sampling steps is not actually worth it')
+    c, A, b = self.RK_TABLEAUS[order]
+
+    timesteps = torch.linspace(1., epsilon_t, num_sampling_steps + 1, device = device, dtype = torch.float64)
+    x = torch.randn(shape, device = device)
+    trajectories = [x]
+    for i in range(num_sampling_steps):
+      t, t_next = timesteps[i], timesteps[i + 1]
+      dt = float(t_next - t) # negative : we go backwards in time
+      c_i, A_i, b_i_ = (c, A, b) if i < num_sampling_steps - 1 else self.RK_TABLEAUS[1]
+      ks = []
+      for stage in range(len(c_i)):
+        x_stage = x
+        for j, a_ij in enumerate(A_i[stage]):
+          if a_ij != 0.:
+            x_stage = x_stage + dt * a_ij * ks[j]
+        t_stage = torch.full((shape[0], ), float(t + c_i[stage] * dt), device = device, dtype = torch.float64)
+        ks.append(self.vp_v_field(
+          model,
+          x_stage,
+          t_stage,
+          beta_min,
+          beta_dist,
+          condition,
+          clipping,
+          lower_clip,
+          upper_clip,
+        ))
+      x = x + dt * sum(b_i * k_i for b_i, k_i in zip(b_i_, ks) if b_i != 0.)
+      trajectories.append(x)
+
+    if denoise_final:
+      t0 = torch.full((shape[0], ), epsilon_t, device = device, dtype = torch.float64)
+      alpha_0, sigma_0 = self.vp_alpha_sigma(
+        t0,
+        shape,
+        beta_min,
+        beta_dist,
+      )
+      out = self.model_output(
+        model,
+        x,
+        t0.float() * 1000.,
+        condition,
+      )
+      _, x = self.predict_eps_x0(
+        out,
+        x,
+        alpha_0,
+        sigma_0,
+        clipping,
+        lower_clip,
+        upper_clip,
+      )
+      trajectories.append(x)
+    return x, torch.stack(trajectories, dim = 0)

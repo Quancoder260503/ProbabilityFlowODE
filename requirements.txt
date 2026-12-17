@@ -1,0 +1,27 @@
+# Core (training, sampling, data)
+torch>=2.0
+torchvision>=0.15
+numpy
+einops
+pyyaml
+tqdm
+
+# Images, plots and gifs
+pillow
+matplotlib
+seaborn
+opencv-python
+
+# Evaluation metrics (Metrics.py : FID, KID, IS, precision / recall, density / coverage)
+scipy
+torch-fidelity
+
+# Logging (the runner writes scalars through a SummaryWriter-style tblogger)
+tensorboard
+
+# Notebook (DiffusionExp.ipynb)
+scikit-learn
+jupyter
+
+# Optional : LSUN needs lmdb
+# lmdb

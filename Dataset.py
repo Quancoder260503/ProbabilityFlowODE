@@ -4,7 +4,15 @@ import torchvision.transforms as transforms
 from torch.utils.data import ConcatDataset, Subset
 from torchvision.datasets import MNIST, CIFAR10, CIFAR100, LSUN, Flowers102, CelebA, ImageFolder 
 
-DATASET_INFO = { "MNIST" : (1, True), "CIFAR10" : (3, True), "CIFAR100" : (3, True), "LSUN" : (3, False), "Flowers102" : (3, True), "CelebA" : (3, True),  "ImageFolder" : (3, False)}
+datasets_dict = { 
+  "MNIST" : (1, True), 
+  "CIFAR10" : (3, True), 
+  "CIFAR100" : (3, True), 
+  "LSUN" : (3, False), 
+  "Flowers102" : (3, True), 
+  "CelebA" : (3, True),  
+  "ImageFolder" : (3, False)
+}
 
 def make_transforms(image_size, num_channels, random_flip = False, center_crop = None):
   base = []
@@ -27,7 +35,7 @@ def get_inverse_data_transform():
 
 
 def check_download(root, download, dataset_name):
-  can_download = DATASET_INFO[dataset_name][1]
+  can_download = datasets_dict[dataset_name][1]
   if os.path.isdir(root) and os.listdir(root):
     return False
   if download and can_download:
@@ -46,22 +54,22 @@ def get_dataset(
   test_fraction = 0.05
 ):
   """
-  :param dataset_name : one of DATASET_INFO
+  :param dataset_name : one of datasets_dict
   :param path : project folder, datasets live in path/datasets/<name>
   :param lsun_category : LSUN scene, e.g. "church_outdoor", "bedroom"
   :param test_fraction : held-out fraction for ImageFolder datasets (which have no official test split)
   :return : (train_dataset, test_dataset, num_channels)
   """
-  if dataset_name not in DATASET_INFO:
-    raise NotImplementedError(f"unsupported dataset: {dataset_name}, choose from {list(DATASET_INFO)}")
-  num_channels = DATASET_INFO[dataset_name][0]
+  if dataset_name not in datasets_dict:
+    raise NotImplementedError(f"unsupported dataset: {dataset_name}, choose from {list(datasets_dict)}")
+  num_channels = datasets_dict[dataset_name][0]
   root = os.path.join(path, "datasets", dataset_name.lower())
   train_transform = make_transforms(image_size, num_channels, random_flip)
   test_transform = make_transforms(image_size, num_channels)
 
   if dataset_name in ("MNIST", "CIFAR10", "CIFAR100"):
     DatasetClass = {"MNIST" : MNIST, "CIFAR10" : CIFAR10, "CIFAR100" : CIFAR100}[dataset_name]
-    download_dataset = should_download(root, download, dataset_name)
+    download_dataset = check_download(root, download, dataset_name)
     train_dataset = DatasetClass(
       root = root, 
       train = True, 
@@ -89,7 +97,7 @@ def get_dataset(
     )
 
   elif dataset_name == "Flowers102":
-    download_dataset = should_download(root, download, dataset_name)
+    download_dataset = check_download(root, download, dataset_name)
     train_dataset = ConcatDataset([
       Flowers102(
         root = root, 
