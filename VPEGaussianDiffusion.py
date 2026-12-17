@@ -19,24 +19,14 @@ Variance Preserving and Variance Exploding Diffusion as in (Yang Song et al 2021
 '''
 
 class VPEGaussianDiffusion(GaussianDiffusion):
-
-  # Defaults, overwritten after construction (e.g. by the Runner, or with the std of the toy data) :
-  #   sigma_data    : std of the data, a 1-element tensor (images) or a (1, D) tensor with one value per dimension (toy 2D data)
-  #   c_noise_scale : the network gets c_noise * c_noise_scale as its time input, 1000 for the image Unet, 1 for the toy MLP
   sigma_data = torch.tensor([[0.5]])
   c_noise_scale = 1.
 
-  # The objective computation as in EDM (https://arxiv.org/pdf/2206.00364)
-  def euclidating_regression(self, model, x_start, timesteps, gaussian_noise):
-    """
-    Placeholder for the EDM training objective (the Runner computes it in edm_loss for now).
-    :param model : the network
-    :param x_start : clean data
-    :param timesteps : noise levels
-    :param gaussian_noise : the noise added to x_start
-    :return : None (not implemented)
-    """
-    pass
+  ''' 
+  ============================================================
+  Euclidating Diffusion Model (continuous time, t in [eps, 1])
+  ============================================================
+  '''
 
   def get_sigma_data(self, x_dim, device):
     """
@@ -44,7 +34,7 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     :param x_dim : number of dimensions of the data, 2 for (B, D), 4 for (B, C, H, W)
     :param device : device of the returned tensor
     :return : float32 tensor of shape (1,) * x_dim if sigma_data has one value, (1, D) for (B, D) data, 
-              or (1, C, 1, 1) for one value per channel of images
+      or (1, C, 1, 1) for one value per channel of images
     """
     sigma_data = torch.as_tensor(self.sigma_data, dtype = torch.float32, device = device).reshape(-1)
     if sigma_data.numel() == 1:
@@ -54,9 +44,7 @@ class VPEGaussianDiffusion(GaussianDiffusion):
   @torch.no_grad()
   def get_edm_out(self, model, x_in, noise_in, condition = None):
     """
-    EDM denoiser D(x; sigma) = c_skip * x + c_out * F(c_in * x, c_noise), x = x_0 + sigma * eps
-    Works for toy data (B, D) and images (B, C, H, W). Runs without gradients, so it is for sampling only : 
-    training must call the network itself (as the Runner's edm_loss does).
+    EDM denoiser D(x; sigma) = c_skip * x + c_out * F(c_in * x, c_noise), x = x_0 + sigma * eps. 
     :param model : the network F, called through model_output (so cfg_scale applies when a condition is given)
     :param x_in : noisy data x, tensor of shape (B, D) or (B, C, H, W)
     :param noise_in : sigma, a python float or a tensor with 1 or B entries
@@ -66,23 +54,15 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     batch_size = x_in.shape[0]
     sigma = torch.as_tensor(noise_in, dtype = torch.float32, device = x_in.device).reshape(-1)
     sigma = sigma.expand(batch_size) if sigma.numel() == 1 else sigma   # (B,)
-    sigma_x = sigma.view((batch_size,) + (1,) * (x_in.dim() - 1))         # (B, 1) or (B, 1, 1, 1)
-    sigma_data = self.get_sigma_data(
-      x_dim = x_in.dim(), 
-      device = x_in.device,
-    )
+    sigma_x = sigma.view((batch_size,) + (1,) * (x_in.dim() - 1))   
+    sigma_data = self.get_sigma_data(x_dim = x_in.dim(), device = x_in.device)
 
     c_in = 1 / torch.sqrt(sigma_x ** 2 + sigma_data ** 2)
     c_out = (sigma_x * sigma_data) / torch.sqrt(sigma_x ** 2 + sigma_data ** 2)
     c_skip = sigma_data ** 2 / (sigma_x ** 2 + sigma_data ** 2)
-    # toy (B, D) models take a (B, 1) time input, the image Unet takes a (B,) one
     c_noise = 0.25 * torch.log(sigma_x if x_in.dim() == 2 else sigma) * self.c_noise_scale
-    out = self.model_output(
-      model, 
-      c_in * x_in.float(), 
-      c_noise, 
-      condition,
-    )
+
+    out = self.model_output(model, c_in * x_in.float(), c_noise, condition)
     return c_skip * x_in + c_out * out, out 
 
   def get_sigma_schedule(
@@ -106,10 +86,11 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     :param sigma_max : largest noise level, None = the default of the discretization
     :param epsilon_s : smallest t of the vp discretization
     :param rho : exponent of the edm discretization
-    :return : dict with 
-                sigma_steps (float64 tensor (N,), decreasing from sigma_max to sigma_min), 
-                sigma_min, sigma_max (floats), 
-                sigma, sigma_prime, sigma_inv, s, s_prime (functions of t)
+    :return : dict {   
+      sigma_steps (float64 tensor (N,), decreasing from sigma_max to sigma_min), 
+      sigma_min, sigma_max (floats), 
+      sigma, sigma_prime, sigma_inv, s, s_prime (functions of t)
+    } 
     """
     assert discretization in ['vp', 've', 'edm']
     assert schedule in ['vp', 've', 'linear']
@@ -220,8 +201,7 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     :param epsilon_s : smallest t of the vp discretization
     :param rho : exponent of the edm discretization
     :param condition : optional condition passed to the network
-    :param gaussian_noise : optional N(0, I) noise of shape `shape` to start from (e.g. to compare samplers on the same noise), 
-                            None = drawn here
+    :param gaussian_noise : optional N(0, I) noise of shape `shape` to start from (e.g. to compare samplers on the same noise), None = drawn here
     :return : (samples of shape `shape`, trajectories of shape [N + 1, *shape] from noise to data)
     """
     assert solver_order in [1, 2]
@@ -247,12 +227,7 @@ class VPEGaussianDiffusion(GaussianDiffusion):
       :param t : current time
       :return : dx/dt, same shape as x
       """
-      D = self.get_edm_out(
-        model, 
-        (x / float(s(t))).float(), 
-        float(sigma(t)), 
-        condition,
-      )[0]
+      D = self.get_edm_out(model, (x / float(s(t))).float(), float(sigma(t)), condition)[0]
       return (float(sigma_prime(t) / sigma(t)) + float(s_prime(t) / s(t))) * x - float(sigma_prime(t) * s(t) / sigma(t)) * D
 
     if gaussian_noise is None:
@@ -264,7 +239,7 @@ class VPEGaussianDiffusion(GaussianDiffusion):
       h = float(t_next - t_curr)
       d_i = drift(x_curr, t_curr)
       x_next = x_curr + h * d_i
-      if solver_order == 2 and i < num_diffusion_steps - 1: # Heun correction, skipped on the last step to t = 0
+      if solver_order == 2 and i < num_diffusion_steps - 1:  
         x_next = x_curr + h * (0.5 * d_i + 0.5 * drift(x_next, t_next))
       trajectories.append(x_next)
 
@@ -280,12 +255,7 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     :return : float64 tensor of shape (N,), decreasing from sigma_max to sigma_min
     """
     sd = float(torch.as_tensor(self.sigma_data, dtype = torch.float64).mean())
-    w = torch.linspace(
-      math.atan(sigma_max / sd), 
-      math.atan(sigma_min / sd), 
-      num_diffusion_steps, 
-      dtype = torch.float64,
-    )
+    w = torch.linspace(math.atan(sigma_max / sd), math.atan(sigma_min / sd), num_diffusion_steps, dtype = torch.float64)
     return (torch.tan(w) * sd).to(device)
 
   @torch.no_grad() 
@@ -309,8 +279,7 @@ class VPEGaussianDiffusion(GaussianDiffusion):
   ): 
     """
     Runge-Kutta sampler in omega space. With z = x / phi(sigma), phi(sigma) = sqrt(sigma^2 + sigma_data^2) and 
-    omega = arctan(sigma / sigma_data), the probability flow ODE becomes dz/domega = -F(c_in * x, c_noise), 
-    which is close to linear, so few steps are enough.
+    omega = arctan(sigma / sigma_data), the probability flow ODE becomes dz/domega = -F(c_in * x, c_noise).
     :param model : the network
     :param shape : shape of the samples, (B, D) or (B, C, H, W)
     :param num_diffusion_steps : number of noise levels N
@@ -362,18 +331,10 @@ class VPEGaussianDiffusion(GaussianDiffusion):
       :param condition : optional condition passed to the network
       :return : dz/domega = -F, same shape as x
       """
-      return -self.get_edm_out(
-        model, 
-        x.float(), 
-        float(sigma_t), 
-        condition,
-      )[1]
+      return -self.get_edm_out(model, x.float(), float(sigma_t), condition)[1]
 
-    # sigma_data per dimension (toy data) or a single value (images); the stage noise levels use their mean
-    sigma_data = self.get_sigma_data(
-      x_dim = len(shape), 
-      device = device,
-    ).double()
+   
+    sigma_data = self.get_sigma_data(x_dim = len(shape), device = device).double()
     sigma_data_ref = float(sigma_data.mean())                    
     omega_fn = lambda sigma_t : torch.atan(sigma_t / sigma_data)    
     phi_fn = lambda sigma_t : torch.sqrt(sigma_t ** 2 + sigma_data ** 2)
@@ -408,17 +369,11 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     return x, torch.stack(trajectories, dim = 0)
 
   '''
-  ===============================================
+  =====================================================
     Variance Exploding (continuous time, t in [eps, 1])
-  ===============================================
+  =====================================================
   '''
-  def ve_alpha_sigma(
-    self,
-    t,
-    broadcast_shape,
-    log_sigma_min,
-    log_sigma_max,
-  ):
+  def ve_alpha_sigma(self, t, broadcast_shape, log_sigma_min, log_sigma_max):
     """
     For variance exploding the drift f(x, t) is 0, so the exponent of the mean scale is 0 and alpha_t = 1, 
       x_t = x_0 + sigma_t * z,  log_sigma_t = log_sigma_min * (1 - t) + log_sigma_max * t
@@ -434,13 +389,7 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     alpha_t = torch.ones_like(sigma_t)
     return alpha_t, sigma_t
 
-  def ve_sample(
-    self,
-    x_data,
-    timesteps,
-    log_sigma_min,
-    log_sigma_max,
-  ):
+  def ve_sample(self, x_data, timesteps, log_sigma_min, log_sigma_max):
     """
     Sample from q(x_t | x_0) = N(x_0, sigma_t^2 * I) for continuous t.
     :param x_data : clean data
@@ -449,12 +398,7 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     :param log_sigma_max : log of the largest noise level (t = 1)
     :return : (x_t, noise), each with the shape of x_data
     """
-    _, sigma_t = self.ve_alpha_sigma(
-      timesteps,
-      x_data.shape,
-      log_sigma_min,
-      log_sigma_max,
-    )
+    _, sigma_t = self.ve_alpha_sigma(timesteps, x_data.shape, log_sigma_min, log_sigma_max)
     noise = torch.randn_like(x_data)
     return x_data + sigma_t * noise, noise
 
@@ -473,7 +417,7 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     """
     Probability flow ODE drift for variance exploding, f = 0 and g(t)^2 = d sigma_t^2 / dt = 2 * (log_sigma_max - log_sigma_min) * sigma_t^2, 
     dx/dt = -0.5 * g(t)^2 * s(x, t) = -(log_sigma_max - log_sigma_min) * sigma_t^2 * s(x, t) = (log_sigma_max - log_sigma_min) * sigma_t * eps
-    :param model : the network, called with t * 1000 as in training
+    :param model : the network, called with t in [0...1]
     :param x_in : current sample
     :param t_in : (B, ) float tensor in [eps, 1]
     :param log_sigma_min : log of the smallest noise level (t = 0)
@@ -484,27 +428,10 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     :param upper_clip : upper bound of the clipping
     :return : dx/dt, same shape as x_in
     """
-    alpha_t, sigma_t = self.ve_alpha_sigma(
-      t_in,
-      x_in.shape,
-      log_sigma_min,
-      log_sigma_max,
-    )
-    out = self.model_output(
-      model,
-      x_in,
-      t_in.float() * 1000.,
-      condition,
-    )   # same time scaling as training
-    eps, _ = self.predict_eps_x0(
-      out,
-      x_in,
-      alpha_t,
-      sigma_t,
-      clip,
-      lower_clip,
-      upper_clip,
-    )
+    alpha_t, sigma_t = self.ve_alpha_sigma(t_in, x_in.shape, log_sigma_min, log_sigma_max)
+
+    out = self.model_output(model, x_in, t_in.float(), condition) 
+    eps, _ = self.predict_eps_x0(out, x_in, alpha_t, sigma_t, clip, lower_clip, upper_clip)
     return (log_sigma_max - log_sigma_min) * sigma_t * eps
 
   @torch.no_grad()
@@ -575,42 +502,18 @@ class VPEGaussianDiffusion(GaussianDiffusion):
 
     if denoise_final:
       t0 = torch.full((shape[0], ), epsilon_t, device = device, dtype = torch.float64)
-      alpha_0, sigma_0 = self.ve_alpha_sigma(
-        t0,
-        shape,
-        log_sigma_min,
-        log_sigma_max,
-      )
-      out = self.model_output(
-        model,
-        x,
-        t0.float() * 1000.,
-        condition,
-      )
-      _, x = self.predict_eps_x0(
-        out,
-        x,
-        alpha_0,
-        sigma_0,
-        clipping,
-        lower_clip,
-        upper_clip,
-      )
+      alpha_0, sigma_0 = self.ve_alpha_sigma(t0, shape, log_sigma_min, log_sigma_max)
+      out = self.model_output(model, x, t0.float(), condition)
+      _, x = self.predict_eps_x0(out, x, alpha_0, sigma_0, clipping, lower_clip, upper_clip)
       trajectories.append(x)
     return x, torch.stack(trajectories, dim = 0)
 
   '''
-  ===============================================
+  ======================================================
     Variance Preserving (continuous time, t in [eps, 1])
-  ===============================================
+  ======================================================
   '''
-  def vp_alpha_sigma(
-    self,
-    t,
-    broadcast_shape,
-    beta_min,
-    beta_dist,
-  ):
+  def vp_alpha_sigma(self, t, broadcast_shape, beta_min, beta_dist):
     """
     alpha_t = sqrt(alpha_bar(t)) = exp(-0.25 * beta_dist * t^2 - 0.5 * beta_min * t), sigma_t = sqrt(1 - alpha_t^2)
     :param t : (B, ) float tensor in [0, 1]
@@ -625,13 +528,7 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     view = (-1,) + (1,) * (len(broadcast_shape) - 1)
     return alpha_t.float().view(view).expand(broadcast_shape), sigma_t.float().view(view).expand(broadcast_shape)
 
-  def vp_sample(
-    self,
-    x_data,
-    timesteps,
-    beta_min,
-    beta_dist,
-  ):
+  def vp_sample(self, x_data, timesteps, beta_min, beta_dist):
     """
     Sample from q(x_t | x_0) = N(alpha_t * x_0, sigma_t^2 * I) for continuous t.
     :param x_data : clean data
@@ -640,12 +537,7 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     :param beta_dist : beta(1) - beta(0), beta(t) = beta_min + beta_dist * t
     :return : (x_t, noise), each with the shape of x_data
     """
-    alpha_t, sigma_t = self.vp_alpha_sigma(
-      timesteps,
-      x_data.shape,
-      beta_min,
-      beta_dist,
-    )
+    alpha_t, sigma_t = self.vp_alpha_sigma(timesteps, x_data.shape, beta_min, beta_dist)
     noise = torch.randn_like(x_data)
     return alpha_t * x_data + sigma_t * noise, noise
 
@@ -663,7 +555,7 @@ class VPEGaussianDiffusion(GaussianDiffusion):
   ):
     """
     Probability flow ODE drift, dx/dt = -0.5 * beta(t) * (x + score), beta(t) = beta_min + beta_dist * t, t in [0, 1].
-    :param model : the network, called with t * 1000 as in training
+    :param model : the network, called with t in [0..1]
     :param x_in : current sample
     :param t_in : (B, ) float tensor in [eps, 1]
     :param beta_min : beta(0)
@@ -674,27 +566,9 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     :param upper_clip : upper bound of the clipping
     :return : dx/dt, same shape as x_in
     """
-    alpha_t, sigma_t = self.vp_alpha_sigma(
-      t_in,
-      x_in.shape,
-      beta_min,
-      beta_dist,
-    )
-    out = self.model_output(
-      model,
-      x_in,
-      t_in.float() * 1000.,
-      condition,
-    )   # same time scaling as training
-    eps, _ = self.predict_eps_x0(
-      out,
-      x_in,
-      alpha_t,
-      sigma_t,
-      clip,
-      lower_clip,
-      upper_clip,
-    )
+    alpha_t, sigma_t = self.vp_alpha_sigma(t_in, x_in.shape, beta_min, beta_dist)
+    out = self.model_output(model, x_in, t_in.float(), condition)   # same time scaling as training
+    eps, _ = self.predict_eps_x0(out, x_in, alpha_t, sigma_t, clip, lower_clip, upper_clip)
     score = -eps / sigma_t
     beta_t = (beta_min + beta_dist * t_in.float()).view((-1,) + (1,) * (x_in.dim() - 1))
     return -0.5 * beta_t * (x_in + score)
@@ -742,7 +616,7 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     trajectories = [x]
     for i in range(num_sampling_steps):
       t, t_next = timesteps[i], timesteps[i + 1]
-      dt = float(t_next - t) # negative : we go backwards in time
+      dt = float(t_next - t) 
       c_i, A_i, b_i_ = (c, A, b) if i < num_sampling_steps - 1 else self.RK_TABLEAUS[1]
       ks = []
       for stage in range(len(c_i)):
@@ -767,26 +641,8 @@ class VPEGaussianDiffusion(GaussianDiffusion):
 
     if denoise_final:
       t0 = torch.full((shape[0], ), epsilon_t, device = device, dtype = torch.float64)
-      alpha_0, sigma_0 = self.vp_alpha_sigma(
-        t0,
-        shape,
-        beta_min,
-        beta_dist,
-      )
-      out = self.model_output(
-        model,
-        x,
-        t0.float() * 1000.,
-        condition,
-      )
-      _, x = self.predict_eps_x0(
-        out,
-        x,
-        alpha_0,
-        sigma_0,
-        clipping,
-        lower_clip,
-        upper_clip,
-      )
+      alpha_0, sigma_0 = self.vp_alpha_sigma(t0, shape, beta_min, beta_dist)
+      out = self.model_output(model, x, t0.float(), condition)
+      _, x = self.predict_eps_x0(out, x, alpha_0, sigma_0, clipping, lower_clip, upper_clip)
       trajectories.append(x)
     return x, torch.stack(trajectories, dim = 0)

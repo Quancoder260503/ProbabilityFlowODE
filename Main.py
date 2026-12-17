@@ -154,14 +154,14 @@ def get_parser():
   parser.add_argument("--gif_frame_duration", default = 40, type = int, required = False, help = "milliseconds per gif frame")
   parser.add_argument("--gif_scale", default = 2, type = int, required = False, help = "nearest-neighbour upscaling of grids and gifs")
   parser.add_argument("--inpainting_masks", default = ["right_half", "center", "random_boxes"], nargs = "+", type = str, required = False,
-                      choices = ["center", "left_half", "right_half", "top_half", "bottom_half", "outpaint", "random_boxes", "random_pixels"])
+    choices = ["center", "left_half", "right_half", "top_half", "bottom_half", "outpaint", "random_boxes", "random_pixels"])
   parser.add_argument("--num_inpaint_images", default = 8, type = int, required = False, help = "validation images to inpaint (grid columns)")
   parser.add_argument("--num_inpaint_samples", default = 4, type = int, required = False, help = "completions per image (grid rows)")
   parser.add_argument("--resample_steps", default = 1, type = int, required = False, help = "RePaint resampling per step (1 = plain replacement, DDPM only)")
 
   ## Evaluation (compute_metrics)
   parser.add_argument("--metrics", default = ["fid", "kid", "is", "precision_recall", "density_coverage"], nargs = "+", type = str, required = False,
-                      choices = ["fid", "kid", "is", "precision_recall", "density_coverage"])
+    choices = ["fid", "kid", "is", "precision_recall", "density_coverage"])
   parser.add_argument("--fid_seed", default = 0, type = int, required = False, help = "torch seed before generating the FID images, so epochs are comparable")
   parser.add_argument("--fid_reference_folder", default = None, type = str, required = False, help = "folder of real pngs; wins over fid_reference_dataset")
   parser.add_argument("--fid_reference_dataset", default = "cifar10-train", type = str, required = False, help = "torch-fidelity registered input, e.g. cifar10-train")
@@ -234,7 +234,7 @@ def get_logger(log_folder, name = "diffusion"):
 
 
 if __name__  == '__main__' :
-  args = parse_args() # first, so --help works without the training dependencies
+  args = parse_args()
 
   random.seed(args.seed)
   np.random.seed(args.seed)

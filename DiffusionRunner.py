@@ -514,10 +514,8 @@ class Runner(ABC):
     :param shape : (B, C, H, W) of the samples
     :param device : where to sample
     :param sampler : 
-        'edm'            : variance_sampler, deterministic Euler (solver_order 1) or Heun (2) on the probability flow ODE, 
-                           with the vp / ve / edm discretization, schedule and scaling of Table 1 in Karras et al 2022
-        'fast_edm'       : fast_variance_sampler, Runge-Kutta of order 1 to 4 in omega = arctan(sigma / sigma_data) space
-        'edm_stochastic' : Algorithm 2 of Karras et al 2022 (S_churn > 0 adds noise back at every step), Euler or Heun
+      'edm' : variance_sampler, deterministic Euler (solver_order 1) or Heun (2) on the probability flow ODE, with the vp / ve / edm discretization, schedule and scaling of Table 1 in Karras et al 2022
+      'fast_edm' : fast_variance_sampler, Runge-Kutta of order 1 to 4 in omega = arctan(sigma / sigma_data) space
     :param num_sampling_steps : number of noise levels N (network calls : N for Euler, about 2N for Heun)
     :param sigma_min : smallest noise level, None = 0.002
     :param sigma_max : largest noise level, None = 80
@@ -574,22 +572,6 @@ class Runner(ABC):
         rho = rho, 
         condition = condition
       )
-    elif sampler == "edm_stochastic": 
-      x, trajectories, pred_x0 = self.edm_stochastic_sampler(
-        model = model, 
-        shape = shape, 
-        device = device, 
-        num_sampling_steps = num_sampling_steps, 
-        solver_order = solver_order, 
-        sigma_min = sigma_min, 
-        sigma_max = sigma_max, 
-        rho = rho, 
-        S_churn = S_churn, 
-        S_min = S_min, 
-        S_max = S_max, 
-        S_noise = S_noise, 
-        condition = condition, 
-      )
     else : 
       raise NotImplementedError(f"Unknown sampler {sampler}, use 'edm', 'fast_edm' or 'edm_stochastic'")
     return (x, trajectories, pred_x0) if traj else x
@@ -608,85 +590,6 @@ class Runner(ABC):
     step_indices = torch.arange(num_sampling_steps, dtype = torch.float64, device = device)
     sigma_steps = (sigma_max ** (1 / rho) + step_indices / max(num_sampling_steps - 1, 1) * (sigma_min ** (1 / rho) - sigma_max ** (1 / rho))) ** rho
     return torch.cat([sigma_steps, torch.zeros_like(sigma_steps[:1])])
-
-  @torch.no_grad()
-  def edm_stochastic_sampler(
-    self, 
-    model, 
-    shape, 
-    device, 
-    num_sampling_steps = 18, 
-    solver_order = 2, 
-    sigma_min = 0.002, 
-    sigma_max = 80., 
-    rho = 7., 
-    S_churn = 0., 
-    S_min = 0., 
-    S_max = float("inf"), 
-    S_noise = 1., 
-    condition = None, 
-    x_known = None, 
-    mask = None, 
-    resample_steps = 1, 
-  ): 
-    """
-    Algorithm 2 of Karras et al 2022. With S_churn = 0 it is the deterministic Euler / Heun sampler.
-    Inpainting : if x_known and mask are given, the known pixels are replaced by x_known + sigma * eps after every step, 
-    and each step is redone resample_steps times (RePaint style) so the two regions agree.
-    :param model : the network
-    :param shape : (B, C, H, W) of the samples
-    :param device : where to sample
-    :param num_sampling_steps : number of noise levels N
-    :param solver_order : 1 (Euler) or 2 (Heun)
-    :param sigma_min : smallest non-zero noise level
-    :param sigma_max : largest noise level
-    :param rho : exponent of the edm discretization
-    :param S_churn : total amount of noise added back (0 = deterministic)
-    :param S_min : churn is applied for sigma in [S_min, S_max]
-    :param S_max : see S_min
-    :param S_noise : std multiplier of the added noise
-    :param condition : optional condition passed to the network
-    :param x_known : inpainting only, images whose known pixels are kept, shape `shape`
-    :param mask : inpainting only, 1 = known pixel, 0 = pixel to generate, shape (B, 1, H, W)
-    :param resample_steps : inpainting only, how many times each step is redone
-    :return : (x_0 of shape `shape`, trajectories [N + 1, *shape] on the cpu, predicted x_0 [N, *shape] on the cpu)
-    """
-    assert solver_order in [1, 2], "edm_stochastic_sampler supports solver_order 1 (Euler) or 2 (Heun)"
-    denoise = lambda x, sigma : self.vpe_gaussian_diffusion.get_edm_out(model, x, sigma, condition)[0]
-    sigma_steps = self.edm_sigma_steps(num_sampling_steps, sigma_min, sigma_max, rho, device)
-    inpainting = x_known is not None and mask is not None
-
-    x_next = torch.randn(shape, device = device) * float(sigma_steps[0])
-    if inpainting: 
-      x_next = mask * (x_known + float(sigma_steps[0]) * torch.randn_like(x_known)) + (1 - mask) * x_next
-    trajectories = [x_next.cpu()]
-    pred_x0 = []
-    for i in range(num_sampling_steps): 
-      sigma_curr, sigma_next = float(sigma_steps[i]), float(sigma_steps[i + 1])
-      for r in range(resample_steps if inpainting else 1): 
-        x_curr = x_next
-        # increase the noise level a little (churn) 
-        gamma = min(S_churn / num_sampling_steps, math.sqrt(2) - 1) if S_min <= sigma_curr <= S_max else 0.
-        sigma_hat = sigma_curr * (1 + gamma)
-        x_hat = x_curr + math.sqrt(max(sigma_hat ** 2 - sigma_curr ** 2, 0.)) * S_noise * torch.randn_like(x_curr)
-
-        # Euler step 
-        denoised = denoise(x_hat, sigma_hat)
-        d_curr = (x_hat - denoised) / sigma_hat
-        x_next = x_hat + (sigma_next - sigma_hat) * d_curr
-
-        # Heun correction, skipped on the last step to sigma = 0
-        if solver_order == 2 and sigma_next > 0: 
-          d_prime = (x_next - denoise(x_next, sigma_next)) / sigma_next
-          x_next = x_hat + (sigma_next - sigma_hat) * (0.5 * d_curr + 0.5 * d_prime)
-
-        if inpainting: 
-          x_next = mask * (x_known + sigma_next * torch.randn_like(x_known)) + (1 - mask) * x_next
-          if r + 1 < resample_steps and sigma_next > 0: # go back to sigma_curr and redo the step 
-            x_next = x_next + math.sqrt(sigma_curr ** 2 - sigma_next ** 2) * torch.randn_like(x_next)
-      trajectories.append(x_next.cpu())
-      pred_x0.append(denoised.cpu())
-    return x_next, torch.stack(trajectories, dim = 0), torch.stack(pred_x0, dim = 0)
 
   def sampling_model(self):
     """
@@ -718,7 +621,7 @@ class Runner(ABC):
   def sample_fid(self):
     """
     Generate num_fid_samples images with the EMA weights and save each one as a png in <image_folder>/fid,
-    for FID / KID / IS. No trajectory is kept, so this is the fast path for large numbers of images.
+    for FID / KID / IS.
     :return : None
     """
     folder = os.path.join(self._params["image_folder"], "fid")
@@ -801,8 +704,7 @@ class Runner(ABC):
   def sample_process(self):
     """
     Display the denoising process : num_display samples generated together, saved in <image_folder>/process as
-      - process.gif : the grid of x_t going from noise to images (with the predicted x_0 next to it if show_pred_x0
-                      and the sampler keeps it, i.e. 'edm_stochastic')
+      - process.gif : the grid of x_t going from noise to data samples
       - process_strip.png : a few samples (rows) at evenly spaced steps (columns)
       - samples.png : the final grid
     Noisy frames are divided by their std for display, otherwise the first frames are saturated noise.

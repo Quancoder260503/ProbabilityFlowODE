@@ -91,8 +91,8 @@ class GaussianDiffusion(object):
     :param clipping : alias kept for backward compatibility, x_0 is clipped if clipped_denoiser or clipping is True
     :param num_slice_proj_vectors : number of random projections v per sample in sliced score matching
     :param continuous_time_model : the model accepts float t (e.g. a sinusoidal / Fourier embedding). If False, t is rounded
-                                   to the nearest integer before the model call, so RK stages at fractional t only get
-                                   an approximate network evaluation (the schedule itself is still continuous)
+    to the nearest integer before the model call, so RK stages at fractional t only get
+    an approximate network evaluation (the schedule itself is still continuous)
     """
     assert obj in ("eps", "score_fn", "x_data"), f"unknown objective: {obj}"
     self.rescale_timesteps = rescale_timesteps
@@ -322,12 +322,6 @@ class GaussianDiffusion(object):
     x_t = self.q_sample(x_start, timesteps, gaussian_noise)
     pred_noise = model(x_t, timesteps)
     return F.mse_loss(pred_noise, gaussian_noise, reduction = "mean")
-
-  """
-  The objective computation as in EDM (https://arxiv.org/pdf/2206.00364)
-  """
-  def euclidating_regression(self, model, x_start, timesteps, gaussian_noise):
-    pass
 
   '''
   ===============================================
