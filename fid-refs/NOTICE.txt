@@ -1,0 +1,8 @@
+"imagenet-64x64-baseline.npz" is derived from the precomputed reference
+statistics by Prafulla Dhariwal and Alex Nichol. The statistics were
+originally shared under the MIT license.
+
+    https://arxiv.org/abs/2105.05233
+    https://github.com/openai/guided-diffusion/blob/main/LICENSE
+    https://github.com/openai/guided-diffusion/tree/main/evaluations
+        VIRTUAL_imagenet64_labeled.npz

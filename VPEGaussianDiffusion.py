@@ -21,6 +21,7 @@ Variance Preserving and Variance Exploding Diffusion as in (Yang Song et al 2021
 class VPEGaussianDiffusion(GaussianDiffusion):
   sigma_data = torch.tensor([[0.5]])
   c_noise_scale = 1.
+  net_type = 'unet'
 
   ''' 
   ============================================================
@@ -51,19 +52,33 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     :param condition : optional condition passed to the network
     :return : (D(x; sigma), raw network output F), both with the shape of x_in
     """
-    batch_size = x_in.shape[0]
-    sigma = torch.as_tensor(noise_in, dtype = torch.float32, device = x_in.device).reshape(-1)
-    sigma = sigma.expand(batch_size) if sigma.numel() == 1 else sigma   # (B,)
-    sigma_x = sigma.view((batch_size,) + (1,) * (x_in.dim() - 1))   
-    sigma_data = self.get_sigma_data(x_dim = x_in.dim(), device = x_in.device)
+    if self.net_type == 'karras_net':
+      batch_size = x_in.shape[0]
+      sigma = torch.as_tensor(noise_in, dtype = torch.float32, device = x_in.device).reshape(-1)
+      sigma = sigma.expand(batch_size) if sigma.numel() == 1 else sigma   # (B,)
+      D_x = model(x_in, sigma, condition)
+      sigma_x = sigma.view((batch_size,) + (1,) * (x_in.dim() - 1))   
+      sigma_data = self.get_sigma_data(x_dim = x_in.dim(), device = x_in.device)
+      c_out = (sigma_x * sigma_data) / torch.sqrt(sigma_x ** 2 + sigma_data ** 2)
+      c_skip = sigma_data ** 2 / (sigma_x ** 2 + sigma_data ** 2)
+      F_x = (D_x - c_skip * x_in) / (c_out + 1e-6)       
+      return D_x, F_x.clip(-10000, 10000)
+    else:
+      batch_size = x_in.shape[0]
+      sigma = torch.as_tensor(noise_in, dtype = torch.float32, device = x_in.device).reshape(-1)
+      sigma = sigma.expand(batch_size) if sigma.numel() == 1 else sigma   # (B,)
+      sigma_x = sigma.view((batch_size,) + (1,) * (x_in.dim() - 1))   
+      sigma_data = self.get_sigma_data(x_dim = x_in.dim(), device = x_in.device)
 
-    c_in = 1 / torch.sqrt(sigma_x ** 2 + sigma_data ** 2)
-    c_out = (sigma_x * sigma_data) / torch.sqrt(sigma_x ** 2 + sigma_data ** 2)
-    c_skip = sigma_data ** 2 / (sigma_x ** 2 + sigma_data ** 2)
-    c_noise = 0.25 * torch.log(sigma_x if x_in.dim() == 2 else sigma) * self.c_noise_scale
-
-    out = self.model_output(model, c_in * x_in.float(), c_noise, condition)
-    return c_skip * x_in + c_out * out, out 
+      c_in = 1 / torch.sqrt(sigma_x ** 2 + sigma_data ** 2)
+      c_out = (sigma_x * sigma_data) / torch.sqrt(sigma_x ** 2 + sigma_data ** 2)
+      c_skip = sigma_data ** 2 / (sigma_x ** 2 + sigma_data ** 2)
+      c_noise = 0.25 * torch.log(sigma_x if x_in.dim() == 2 else sigma) * self.c_noise_scale
+      
+      
+      out = self.model_output(model, c_in * x_in.float(), c_noise, condition)
+    # print(out.mean(), out.std(), (c_in * x_in.float()).mean(), )
+      return c_skip * x_in + c_out * out, out 
 
   def get_sigma_schedule(
     self, 
@@ -205,6 +220,7 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     :return : (samples of shape `shape`, trajectories of shape [N + 1, *shape] from noise to data)
     """
     assert solver_order in [1, 2]
+
     schedule_fns = self.get_sigma_schedule(
       num_diffusion_steps = num_diffusion_steps, 
       discretization = discretization, 
@@ -220,18 +236,19 @@ class VPEGaussianDiffusion(GaussianDiffusion):
 
     time_steps = sigma_inv(schedule_fns['sigma_steps'])
     time_steps = torch.cat([time_steps, torch.zeros_like(time_steps[:1])]) # t_N = 0
-
     def drift(x, t):
       """
       :param x : current sample
       :param t : current time
       :return : dx/dt, same shape as x
       """
-      D = self.get_edm_out(model, (x / float(s(t))).float(), float(sigma(t)), condition)[0]
+      
+      D = self.get_edm_out(model, x / float(s(t)), float(sigma(t)), condition)[0]
       return (float(sigma_prime(t) / sigma(t)) + float(s_prime(t) / s(t))) * x - float(sigma_prime(t) * s(t) / sigma(t)) * D
 
     if gaussian_noise is None:
       gaussian_noise = torch.randn(shape, device = device)
+     
     x_next = gaussian_noise.to(device) * float(sigma(time_steps[0])) * float(s(time_steps[0]))
     trajectories = [x_next]
     for i, (t_curr, t_next) in enumerate(zip(time_steps[:-1], time_steps[1:])):
@@ -242,28 +259,83 @@ class VPEGaussianDiffusion(GaussianDiffusion):
       if solver_order == 2 and i < num_diffusion_steps - 1:  
         x_next = x_curr + h * (0.5 * d_i + 0.5 * drift(x_next, t_next))
       trajectories.append(x_next)
+    #  print((x_next[0] - x_next[1]).abs().max(), (x_next[0] - x_next[3]).abs().max())
 
     return x_next, torch.stack(trajectories, dim = 0)
     
-  def get_radian_noise_scale(self, sigma_min, sigma_max, num_diffusion_steps, device):
-    """
-    Noise levels spaced uniformly in omega = arctan(sigma / sigma_data), with sigma_data averaged over dimensions.
-    :param sigma_min : smallest noise level
-    :param sigma_max : largest noise level
-    :param num_diffusion_steps : number of noise levels N
-    :param device : device of the returned tensor
-    :return : float64 tensor of shape (N,), decreasing from sigma_max to sigma_min
-    """
+  def get_radian_noise_scale(self, sigma_min, sigma_max, num_diffusion_steps, sigma_scale, device, rho = 7.0):
     sd = float(torch.as_tensor(self.sigma_data, dtype = torch.float64).mean())
-    w = torch.linspace(math.atan(sigma_max / sd), math.atan(sigma_min / sd), num_diffusion_steps, dtype = torch.float64)
+    w_max, w_min = math.atan(sigma_max / sd), math.atan(sigma_min / sd)
+    i = torch.arange(num_diffusion_steps, dtype = torch.float64) / max(num_diffusion_steps - 1, 1)
+    w = (w_max ** (1 / rho) + i * (w_min ** (1 / rho) - w_max ** (1 / rho))) ** rho
     return (torch.tan(w) * sd).to(device)
+   
+
+  @torch.no_grad() 
+  def fast_variance_multistep_update(
+    self, 
+    z_in, 
+    model_prev_list, 
+    sigma_prev_list, 
+    sigma_t,  
+    omega_fn, 
+    solver_order, 
+    centroid, 
+  ): 
+    """
+    Multistep solver for fast edm sampler, the aim is to increase number of sampling steps with the same NFEs 
+    :param z_in: a pytorch tensor. The initial value at sigma(s) 
+    :param model_prev_list : a list of pytorch tensor. The previously computedd model values 
+    :param sigma_t : a list of pytorch tensor. The previous times, each time has the shape (1, )
+    :param sigma_t : a pytorch tensor, the ending time, with the shape (1, )
+    :param omega_fn : mapping from sigma space to omega space 
+    :param solver_order : the order of the solver 
+    :param centroid : discritization using centroid ? 
+    :returns: 
+      x_t a pytorch tensor. the approximated solution at sigma(t)  
+    """
+    
+    if solver_order == 1: 
+      model_prev = model_prev_list[-1] 
+      sigma_prev = sigma_prev_list[-1] 
+      omega_prev = omega_fn(sigma_prev)
+      omega_t = omega_fn(sigma_t) 
+      delta = omega_prev - omega_t 
+      F_1 = (model_prev - z_in * torch.cos(omega_prev)) / torch.sin(omega_prev)
+      return torch.cos(delta) * z_in + torch.sin(delta) * F_1 
+
+    elif solver_order == 2: 
+      model_prev_a, model_prev_b = model_prev_list[-2], model_prev_list[-1] 
+      sigma_prev_a, sigma_prev_b = sigma_prev_list[-2], sigma_prev_list[-1]
+
+      omega_prev_a = omega_fn(sigma_prev_a) 
+      omega_prev_b = omega_fn(sigma_prev_b) 
+      omega_t = omega_fn(sigma_t)
+      delta_curr = omega_prev_b - omega_t 
+      delta_prev = omega_prev_a - omega_prev_b
+
+      if not centroid :
+        ratio = delta_prev / delta_curr 
+        D_1 = (0.5 / ratio) * (model_prev_b - model_prev_a) + model_prev_b
+      else : 
+        M0 = 1 / torch.tan(omega_t) - 1 / torch.tan(omega_prev_b)
+        M1 = torch.log(torch.sin(omega_prev_b) / torch.sin(omega_t)) - delta_curr / torch.tan(omega_t)
+        D_1 = -M_1 / M_0 / delta_prev * (model_prev_b - model_prev_a) + model_prev_b 
+
+      F_1 = (D_1 - z_in * torch.cos(omega_prev_b)) / torch.sin(omega_prev_b)
+      return torch.cos(delta_curr) * z_in + torch.sin(delta_curr) * F_1
+    else: 
+      raise ValueError("Solver Order Higher than {1, 2} is not implemented for now")
+
 
   @torch.no_grad() 
   def fast_variance_sampler( 
     self,
     model,
     shape, 
-    num_diffusion_steps, 
+    num_diffusion_steps,
+    multistep = False,  
+    centroid = False, 
     device = 'cuda', 
     solver_order = 2,
     radian_space = True, 
@@ -296,9 +368,10 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     :param condition : optional condition passed to the network
     :param gaussian_noise : optional N(0, I) noise of shape `shape` to start from, None = drawn here
     :return : (samples of shape `shape`, trajectories of shape [N + 1, *shape] from noise to data)
+
     """
-    if solver_order not in self.RK_TABLEAUS:
-      raise NotImplementedError('Order higher than 4 is inefficient, the trade off for having fewer sampling steps is not actually worth it')
+    if solver_order not in [1, 2]:
+      raise NotImplementedError('Order higher than 2 is inefficient, the trade off for having fewer sampling steps is not actually worth it')
     schedule_fns = self.get_sigma_schedule(
       num_diffusion_steps = num_diffusion_steps, 
       discretization = discretization, 
@@ -311,61 +384,114 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     )
     sigma, sigma_inv, s = schedule_fns['sigma'], schedule_fns['sigma_inv'], schedule_fns['s']
 
-    if radian_space: 
+    if radian_space:
       sigma_steps = self.get_radian_noise_scale(
         sigma_min = schedule_fns['sigma_min'], 
-        sigma_max = schedule_fns['sigma_max'], 
+        sigma_max = schedule_fns['sigma_max'],
         num_diffusion_steps = num_diffusion_steps, 
-        device = 'cpu', 
-      ) 
-    else : 
+        sigma_scale = None,
+        rho = rho,  
+        device = 'cpu'
+      )
+    else:
       sigma_steps = schedule_fns['sigma_steps']
-
+    sigma_steps = torch.cat([sigma_steps.cpu(), torch.zeros(1, dtype = torch.float64)])  # end at sigma = 0
     time_steps = sigma_inv(sigma_steps)
-    time_steps = torch.cat([time_steps, torch.zeros_like(time_steps[:1])]) # t_N = 0
 
-    def drift(x, sigma_t, condition):
-      """
-      :param x : current sample, in x space (not z)
-      :param sigma_t : current noise level, a float
-      :param condition : optional condition passed to the network
-      :return : dz/domega = -F, same shape as x
-      """
-      return -self.get_edm_out(model, x.float(), float(sigma_t), condition)[1]
-
-   
+    def drift(x, sigma_t):
+      return self.get_edm_out(model, x.float(), float(sigma_t), condition)[1].double()
+     
     sigma_data = self.get_sigma_data(x_dim = len(shape), device = device).double()
-    sigma_data_ref = float(sigma_data.mean())                    
-    omega_fn = lambda sigma_t : torch.atan(sigma_t / sigma_data)    
-    phi_fn = lambda sigma_t : torch.sqrt(sigma_t ** 2 + sigma_data ** 2)
+    omega_fn = lambda sigma : torch.atan(sigma / sigma_data)
+    inv_omega_fn = lambda omega : torch.tan(omega) * sigma_data 
+    phi_fn = lambda sigma : torch.sqrt(sigma ** 2 + sigma_data ** 2)
 
-    c, A, b = self.RK_TABLEAUS[solver_order]
+    omega_max = omega_fn(sigma_max)
 
-    sigma_start = float(sigma(time_steps[0]))
+    sigma_start = float(sigma_steps[0])
     if gaussian_noise is None:
       gaussian_noise = torch.randn(shape, device = device)
     z = gaussian_noise.to(device).double() * sigma_start / phi_fn(sigma_start)
     trajectories = [(z * phi_fn(sigma_start) * float(s(time_steps[0]))).float()]
+    
+    if solver_order == 1: 
+      for i in range(len(sigma_steps) - 1):
+        sigma_t, sigma_s = float(sigma_steps[i]), float(sigma_steps[i + 1])
+        delta = omega_fn(sigma_t) - omega_fn(sigma_s)          
+        F_t = drift(z * phi_fn(sigma_t), sigma_t)
+        z = torch.cos(delta) * z + torch.sin(delta) * F_t  # exact step for constant D (= DDIM)
+        trajectories.append((z * phi_fn(sigma_s) * float(s(time_steps[i + 1]))).float())
+    elif solver_order == 2:
+      n = len(sigma_steps) - 1
+      if multistep == False:
+        ## Singlestep solver
+        for i in range(n):
+          sigma_t, sigma_s = float(sigma_steps[i]), float(sigma_steps[i + 1])
+          omega_t, omega_s = omega_fn(sigma_t), omega_fn(sigma_s)
+          delta = omega_t - omega_s
+          F_t = drift(z * phi_fn(sigma_t), sigma_t)
+          if i == n - 1:                       
+            z = torch.cos(delta) * z + torch.sin(delta) * F_t
+          else:
+            if not centroid:
+              omega_mid = 0.5 * (omega_t + omega_s)
+            else:
+              M0 = 1 / torch.tan(omega_s) - 1 / torch.tan(omega_t)
+              M1 = torch.log(torch.sin(omega_t) / torch.sin(omega_s)) - delta / torch.tan(omega_s)
+              omega_mid = omega_t + M1 / M0
+            d_mid = omega_t - omega_mid
+            z_mid = torch.cos(d_mid) * z + torch.sin(d_mid) * F_t
+            sigma_mid = inv_omega_fn(omega_mid)
+            A_mid = torch.cos(omega_mid) * z_mid + torch.sin(omega_mid) * drift(z_mid * phi_fn(sigma_mid), sigma_mid)
+            F_tilde = (A_mid - torch.cos(omega_t) * z) / torch.sin(omega_t)
+            z = torch.cos(delta) * z + torch.sin(delta) * F_tilde
+          trajectories.append((z * phi_fn(sigma_s) * float(s(time_steps[i + 1]))).float())
+      else:
+        ## Multistep solver
+        model_prev_list = [torch.cos(omega_max) * z + torch.sin(omega_max) * drift(z * phi_fn(sigma_max), sigma_max)] # Storing D_theta / sigma_data defined in Karras paper  
+        sigma_prev_list = [sigma_max]
+    
+        for i in range(1, solver_order): 
+          sigma = sigma_steps[i] 
+          z = self.fast_variance_multistep_update(
+            z_in = z, 
+            model_prev_list = model_prev_list, 
+            sigma_prev_list = sigma_prev_list, 
+            sigma_t = sigma, 
+            omega_fn = omega_fn, 
+            solver_order = i, 
+            centroid = centroid, 
+          )
+          trajectories.append((z * phi_fn(sigma) * float(s(time_steps[i]))).float())
+          omega = omega_fn(sigma) 
+          model_prev_list.append(torch.cos(omega) * z + torch.sin(omega) * drift(z * phi_fn(sigma), sigma)) 
+          sigma_prev_list.append(sigma)
+        
+        for i in range(solver_order, n):
+          sigma_s = float(sigma_steps[i])
+          if i == n - 1:                       
+            z = model_prev_list[-1]
+          else:
+            z = self.fast_variance_multistep_update(
+              z_in = z, 
+              model_prev_list = model_prev_list, 
+              sigma_prev_list = sigma_prev_list, 
+              sigma_t = sigma_s, 
+              omega_fn = omega_fn, 
+              solver_order = solver_order, 
+              centroid = centroid, 
+            ) 
+          
+            for  j in range(order - 1): 
+              sigma_prev_list[j] = sigma_prev_list[j + 1] 
+              model_prev_list[j] = model_prev_list[j + 1]
+            
+            sigma_prev_list[-1] = sigma_s
+            model_prev_list[-1] = torch.cos(omega_s) * z + torch.sin(omega_s) * drift(z * phi_fn(sigma_s), sigma_s) 
+            
+          trajectories.append((z * phi_fn(sigma_s) * float(s(time_steps[i + 1]))).float())
 
-    for i in range(num_diffusion_steps):
-      t, t_next = time_steps[i], time_steps[i + 1]
-      sigma_t, sigma_t_next = float(sigma(t)), float(sigma(t_next))
-      d_omega = omega_fn(sigma_t_next) - omega_fn(sigma_t)         
-      omega_t_ref = math.atan(sigma_t / sigma_data_ref)
-      d_omega_ref = math.atan(sigma_t_next / sigma_data_ref) - omega_t_ref
-      c_i, A_i, b_i_ = (c, A, b) if i < num_diffusion_steps - 1 else self.RK_TABLEAUS[1]
-      ks = []
-      for stage in range(len(c_i)):
-        z_stage = z
-        for j, a_ij in enumerate(A_i[stage]):
-          if a_ij != 0.:
-            z_stage = z_stage + d_omega * a_ij * ks[j]
-        sigma_stage = math.tan(omega_t_ref + c_i[stage] * d_omega_ref) * sigma_data_ref
-        ks.append(drift(z_stage * phi_fn(sigma_stage), sigma_stage, condition).double())
-      z = z + d_omega * sum(b_i * k_i for b_i, k_i in zip(b_i_, ks) if b_i != 0.)
-      trajectories.append((z * phi_fn(sigma_t_next) * float(s(t_next))).float())
-
-    x = trajectories[-1]
+    x = (z * phi_fn(sigma_min)).float()
     return x, torch.stack(trajectories, dim = 0)
 
   '''

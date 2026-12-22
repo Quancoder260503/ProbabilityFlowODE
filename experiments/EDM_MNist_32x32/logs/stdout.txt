@@ -1,6 +1,0 @@
-INFO - Main.py - 2026-12-17 20:50:16,204 - [INFO] Run EDM_MNist_32x32 (EDM_MNist_32x32) | mode : train | device : cuda
-INFO - DiffusionRunner.py - 2026-12-17 20:50:17,348 - [INFO] (Runner) This module has 3538465 parameters!
-INFO - DiffusionRunner.py - 2026-12-17 20:50:17,349 - [INFO] (Runner) Initializing ModelFn with params
-INFO - DiffusionRunner.py - 2026-12-17 20:50:17,349 - ==========================================================================================
-INFO - DiffusionRunner.py - 2026-12-17 20:50:17,349 - [INFO] Runner | global step : 000001 | epoch : 000000 | Start training
-INFO - DiffusionRunner.py - 2026-12-17 20:50:17,350 - ==========================================================================================

@@ -22,6 +22,7 @@ from torch.utils.data import DataLoader
 import shutil
 import torch_fidelity
 from Dataset import *
+from KarrasModel import *
 sns.set_style("darkgrid")
 
 
@@ -86,13 +87,13 @@ class Runner(ABC):
     thisname = self.__class__.__name__
 
     self.init_data()
+    self.init_algo()
     self.init_model()
     self._model.to(self._device)
     self._optimizer_fn = self.select_optimizer()
     self._params.setdefault("learning_rate_type", "epochwise") # 'stepwise' or 'epochwise'
     self.select_lr_fn()
     self.ema_helper_init()
-    self.init_algo()
     self.inverse_data_transform = transforms.Compose([
       transforms.Lambda(lambda x : ((x + 1.0) / 2.0).clamp(0.0, 1.0)), # [-1, 1] -> [0, 1]
       transforms.ToPILImage(),
@@ -178,6 +179,12 @@ class Runner(ABC):
         residual_block_up_down = self._params["residual_block_up_down"],
         embedding_to_model_dim_ratio = self._params["embedding_to_model_dim_ratio"],
       )
+    elif self._params['model_architecture'] == 'karras_net': 
+      # Karras net for evaluation only 
+      self._model = load_edm_checkpoint(self._params['karras_model_weight'], device = self._params['device'])
+      self._ema_model = copy.deepcopy(self._model).eval().requires_grad_(False)
+      self.vpe_gaussian_diffusion.net_type = 'karras_net'
+
     else:
       raise NotImplementedError(f"Model architecture {self._params['model_architecture']} not found")
 
@@ -490,6 +497,8 @@ class Runner(ABC):
     model, 
     shape, 
     device,
+    multistep = False, 
+    centroid = False, 
     sampler = "edm", 
     num_sampling_steps = 18, 
     sigma_min = None,
@@ -517,6 +526,7 @@ class Runner(ABC):
       'edm' : variance_sampler, deterministic Euler (solver_order 1) or Heun (2) on the probability flow ODE, with the vp / ve / edm discretization, schedule and scaling of Table 1 in Karras et al 2022
       'fast_edm' : fast_variance_sampler, Runge-Kutta of order 1 to 4 in omega = arctan(sigma / sigma_data) space
     :param num_sampling_steps : number of noise levels N (network calls : N for Euler, about 2N for Heun)
+    :param centroid : find the mid point by centroid ? 
     :param sigma_min : smallest noise level, None = 0.002
     :param sigma_max : largest noise level, None = 80
     :param solver_order : 1 or 2 for 'edm' and 'edm_stochastic', 1 to 4 for 'fast_edm'
@@ -542,7 +552,9 @@ class Runner(ABC):
       x, trajectories = self.vpe_gaussian_diffusion.fast_variance_sampler(
         model = model, 
         shape = shape, 
-        num_diffusion_steps = num_sampling_steps, 
+        num_diffusion_steps = num_sampling_steps,
+        multistep = multistep,  
+        centroid = centroid, 
         device = device, 
         solver_order = solver_order, 
         radian_space = radian_space, 
@@ -618,33 +630,58 @@ class Runner(ABC):
       indices.append(num_frames_total - 1)
     return indices
 
-  def sample_fid(self):
+  def sample_fid(self, seed = 0):
     """
     Generate num_fid_samples images with the EMA weights and save each one as a png in <image_folder>/fid,
-    for FID / KID / IS.
+    for FID / KID / IS. Noise is seeded per round so every solver sees the same x_T.
+    :param seed : base seed, round r uses seed + r
     :return : None
     """
-    folder = os.path.join(self._params["image_folder"], "fid")
+  
+    folder_name = (
+      f"fid_solver_{self._params['sampler']}"
+      f"_multisteps_{self._params['multistep']}"
+      f"_steps_{self._params['num_sampling_steps']}"
+      f"_order_{self._params['solver_order']}"
+      f"_radian_{self._params['radian_space']}"
+      f"_centroid_{self._params.get('centroid', False)}"
+      f"_rho_{self._params['rho']}"
+    )
+    folder = os.path.join(self._params["image_folder"], folder_name)
     os.makedirs(folder, exist_ok = True)
     model = self.sampling_model()
     num_images = self._params["num_fid_samples"]
+    num_classes = self._params["num_classes"]
+    device = self._device
 
     img_id = 0
     num_rounds = math.ceil(num_images / self._params["sampling_batch_size"])
     with torch.no_grad():
-      for _ in tqdm.tqdm(range(num_rounds), desc = "Generating images for FID evaluation"):
+      for round_idx in tqdm.tqdm(range(num_rounds), desc = "Generating images for FID evaluation"):
+        torch.manual_seed(seed + round_idx)
         batch_size = min(self._params["sampling_batch_size"], num_images - img_id)
+        class_labels = None
+        if num_classes > 0:
+          class_labels = torch.eye(num_classes, device = device)[torch.randint(num_classes, size = [batch_size], device = device)]
         samples = self.sampling_fn(
-          model = model, 
-          shape = self.sample_shape(batch_size), 
-          device = self._device,
-          traj = False, 
-          **self.sampler_kwargs(), 
+          model = model,
+          shape = self.sample_shape(batch_size),
+          device = device,
+          traj = False,
+          centroid = self._params['centroid'],
+          multistep = self._params['multistep'], 
+          condition = class_labels,
+          **self.sampler_kwargs(),
         )
-        for image in samples.clamp(-1., 1.).cpu():
-          np_img = np.array(self.inverse_data_transform(image))
-          if np_img.ndim == 3 and np_img.shape[2] == 3:
+
+       # print(samples)
+        images = (samples * 127.5 + 128).clip(0, 255).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+        #exit(0)
+        for np_img in images:
+          if np_img.shape[2] == 3:
             np_img = cv2.cvtColor(np_img, cv2.COLOR_RGB2BGR) # cv2 expects BGR
+          elif np_img.shape[2] == 1:
+            np_img = np_img[:, :, 0]
           cv2.imwrite(os.path.join(folder, f"{img_id}.png"), np_img)
           img_id += 1
 
@@ -673,7 +710,7 @@ class Runner(ABC):
       fid = True,
       kid = True,
       isc = True,
-      kid_subset_size = min(1000, num_images),         # must not exceed the number of samples
+      kid_subset_size = min(1000, num_images),       
       samples_find_deep = True,
       verbose = False,
     )

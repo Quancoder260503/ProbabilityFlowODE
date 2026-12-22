@@ -1,2 +1,11 @@
 datasets
+experiments 
 checkpoint
+karras_weights
+fid_stats 
+fid_refs 
+*.png 
+*.jpeg 
+*.pkl
+*.npz
+*.zip
