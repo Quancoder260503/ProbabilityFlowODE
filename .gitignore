@@ -3,9 +3,12 @@ experiments
 checkpoint
 karras_weights
 fid_stats 
+ckpt 
 fid_refs 
+data
 *.png 
 *.jpeg 
 *.pkl
 *.npz
 *.zip
+*.gz

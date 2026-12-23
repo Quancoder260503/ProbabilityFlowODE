@@ -497,6 +497,7 @@ class Runner(ABC):
     model, 
     shape, 
     device,
+    corrector = False, 
     multistep = False, 
     centroid = False, 
     sampler = "edm", 
@@ -526,6 +527,8 @@ class Runner(ABC):
       'edm' : variance_sampler, deterministic Euler (solver_order 1) or Heun (2) on the probability flow ODE, with the vp / ve / edm discretization, schedule and scaling of Table 1 in Karras et al 2022
       'fast_edm' : fast_variance_sampler, Runge-Kutta of order 1 to 4 in omega = arctan(sigma / sigma_data) space
     :param num_sampling_steps : number of noise levels N (network calls : N for Euler, about 2N for Heun)
+    :param multistep : using multistep method ? 
+    :param corrector : using PECE ODE ? 
     :param centroid : find the mid point by centroid ? 
     :param sigma_min : smallest noise level, None = 0.002
     :param sigma_max : largest noise level, None = 80
@@ -553,6 +556,7 @@ class Runner(ABC):
         model = model, 
         shape = shape, 
         num_diffusion_steps = num_sampling_steps,
+        corrector = corrector, 
         multistep = multistep,  
         centroid = centroid, 
         device = device, 
@@ -646,7 +650,9 @@ class Runner(ABC):
       f"_radian_{self._params['radian_space']}"
       f"_centroid_{self._params.get('centroid', False)}"
       f"_rho_{self._params['rho']}"
+      f"_corrector_{self._params['corrector']}"
     )
+    
     folder = os.path.join(self._params["image_folder"], folder_name)
     os.makedirs(folder, exist_ok = True)
     model = self.sampling_model()
@@ -668,6 +674,7 @@ class Runner(ABC):
           shape = self.sample_shape(batch_size),
           device = device,
           traj = False,
+          corrector = self._params['corrector'], 
           centroid = self._params['centroid'],
           multistep = self._params['multistep'], 
           condition = class_labels,

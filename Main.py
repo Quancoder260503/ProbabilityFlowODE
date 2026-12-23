@@ -149,6 +149,8 @@ def get_parser():
   parser.add_argument("--image_folder", default = None, type = str, required = False, help = "generated images (default : <model_prefix>/gen_image)")
   parser.add_argument("--save_gif", default = True, type = str2bool, required = False, help = "save the denoising process of the inpainting grids as gifs")
   parser.add_argument("--centroid", default = False, type = str2bool, required = False, help = "discritize using centroid ?")
+  parser.add_argument("--corrector", default = False, type = str2bool, required = False, help = "using PECE ODE ?") 
+
   
   ## Display (sample_process) and inpainting (sample_inpainting)
   parser.add_argument("--num_display", default = 64, type = int, required = False, help = "number of samples in the process grid")

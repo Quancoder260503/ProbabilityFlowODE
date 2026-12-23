@@ -259,7 +259,6 @@ class VPEGaussianDiffusion(GaussianDiffusion):
       if solver_order == 2 and i < num_diffusion_steps - 1:  
         x_next = x_curr + h * (0.5 * d_i + 0.5 * drift(x_next, t_next))
       trajectories.append(x_next)
-    #  print((x_next[0] - x_next[1]).abs().max(), (x_next[0] - x_next[3]).abs().max())
 
     return x_next, torch.stack(trajectories, dim = 0)
     
@@ -318,14 +317,37 @@ class VPEGaussianDiffusion(GaussianDiffusion):
         ratio = delta_prev / delta_curr 
         D_1 = (0.5 / ratio) * (model_prev_b - model_prev_a) + model_prev_b
       else : 
-        M0 = 1 / torch.tan(omega_t) - 1 / torch.tan(omega_prev_b)
-        M1 = torch.log(torch.sin(omega_prev_b) / torch.sin(omega_t)) - delta_curr / torch.tan(omega_t)
+        M_0 = 1 / torch.tan(omega_t) - 1 / torch.tan(omega_prev_b)
+        M_1 = torch.log(torch.sin(omega_prev_b) / torch.sin(omega_t)) - delta_curr / torch.tan(omega_t)
         D_1 = -M_1 / M_0 / delta_prev * (model_prev_b - model_prev_a) + model_prev_b 
 
       F_1 = (D_1 - z_in * torch.cos(omega_prev_b)) / torch.sin(omega_prev_b)
       return torch.cos(delta_curr) * z_in + torch.sin(delta_curr) * F_1
+    elif solver_order == 3: 
+      model_prev_a, model_prev_b, model_prev_c = model_prev_list[-3], model_prev_list[-2], model_prev_list[-1]
+      sigma_prev_a, sigma_prev_b, sigma_prev_c = sigma_prev_list[-3], sigma_prev_list[-2], sigma_prev_list[-1]
+      omega_prev_a, omega_prev_b, omega_prev_c = omega_fn(sigma_prev_a), omega_fn(sigma_prev_b), omega_fn(sigma_prev_c)
+      omega_t = omega_fn(sigma_t)
+      delta_curr = omega_prev_c - omega_t
+
+      mid_ab = (omega_prev_a + omega_prev_b) * 0.5
+      mid_bc = (omega_prev_b + omega_prev_c) * 0.5
+      deriv_mid_ab = (model_prev_a - model_prev_b) / (omega_prev_a - omega_prev_b)
+      deriv_mid_bc = (model_prev_b - model_prev_c) / (omega_prev_b - omega_prev_c)
+
+      double_deriv_c = (deriv_mid_ab - deriv_mid_bc) / (mid_ab - mid_bc)
+      deriv_c = deriv_mid_bc + (omega_prev_c - mid_bc) * double_deriv_c
+      
+      M_0 = 1 / torch.tan(omega_t) - 1 / torch.tan(omega_prev_c)
+      M_1 = torch.log(torch.sin(omega_prev_c) / torch.sin(omega_t)) - delta_curr / torch.tan(omega_t)
+      m1 = M_1 / M_0
+      m2 = m1 ** 2 + delta_curr ** 2 / 12.
+      D_1 = model_prev_c + m1 * deriv_c + 0.5 * m2 * double_deriv_c
+      F_1 = (D_1 - z_in * torch.cos(omega_prev_c)) / torch.sin(omega_prev_c)
+      return torch.cos(delta_curr) * z_in + torch.sin(delta_curr) * F_1
+
     else: 
-      raise ValueError("Solver Order Higher than {1, 2} is not implemented for now")
+      raise ValueError("Solver Order other than {1, 2, 3} is not implemented for now")
 
 
   @torch.no_grad() 
@@ -335,6 +357,7 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     shape, 
     num_diffusion_steps,
     multistep = False,  
+    corrector = False, 
     centroid = False, 
     device = 'cuda', 
     solver_order = 2,
@@ -367,11 +390,10 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     :param rho : exponent of the edm discretization
     :param condition : optional condition passed to the network
     :param gaussian_noise : optional N(0, I) noise of shape `shape` to start from, None = drawn here
+    :param corrector : using predictor-corrector ODE ?
     :return : (samples of shape `shape`, trajectories of shape [N + 1, *shape] from noise to data)
 
     """
-    if solver_order not in [1, 2]:
-      raise NotImplementedError('Order higher than 2 is inefficient, the trade off for having fewer sampling steps is not actually worth it')
     schedule_fns = self.get_sigma_schedule(
       num_diffusion_steps = num_diffusion_steps, 
       discretization = discretization, 
@@ -406,47 +428,51 @@ class VPEGaussianDiffusion(GaussianDiffusion):
     inv_omega_fn = lambda omega : torch.tan(omega) * sigma_data 
     phi_fn = lambda sigma : torch.sqrt(sigma ** 2 + sigma_data ** 2)
 
-    omega_max = omega_fn(sigma_max)
+  
 
     sigma_start = float(sigma_steps[0])
+    omega_max = omega_fn(sigma_start)
     if gaussian_noise is None:
       gaussian_noise = torch.randn(shape, device = device)
     z = gaussian_noise.to(device).double() * sigma_start / phi_fn(sigma_start)
     trajectories = [(z * phi_fn(sigma_start) * float(s(time_steps[0]))).float()]
-    
-    if solver_order == 1: 
-      for i in range(len(sigma_steps) - 1):
-        sigma_t, sigma_s = float(sigma_steps[i]), float(sigma_steps[i + 1])
-        delta = omega_fn(sigma_t) - omega_fn(sigma_s)          
-        F_t = drift(z * phi_fn(sigma_t), sigma_t)
-        z = torch.cos(delta) * z + torch.sin(delta) * F_t  # exact step for constant D (= DDIM)
-        trajectories.append((z * phi_fn(sigma_s) * float(s(time_steps[i + 1]))).float())
-    elif solver_order == 2:
-      n = len(sigma_steps) - 1
-      if multistep == False:
-        ## Singlestep solver
+    n = len(sigma_steps) - 1
+    if multistep == False:
+      assert solver_order in [1, 2], "For single step solver, order at least 3 is not worth it"
+      if solver_order == 1: 
         for i in range(n):
           sigma_t, sigma_s = float(sigma_steps[i]), float(sigma_steps[i + 1])
-          omega_t, omega_s = omega_fn(sigma_t), omega_fn(sigma_s)
-          delta = omega_t - omega_s
+          delta = omega_fn(sigma_t) - omega_fn(sigma_s)          
           F_t = drift(z * phi_fn(sigma_t), sigma_t)
-          if i == n - 1:                       
-            z = torch.cos(delta) * z + torch.sin(delta) * F_t
-          else:
-            if not centroid:
-              omega_mid = 0.5 * (omega_t + omega_s)
-            else:
-              M0 = 1 / torch.tan(omega_s) - 1 / torch.tan(omega_t)
-              M1 = torch.log(torch.sin(omega_t) / torch.sin(omega_s)) - delta / torch.tan(omega_s)
-              omega_mid = omega_t + M1 / M0
-            d_mid = omega_t - omega_mid
-            z_mid = torch.cos(d_mid) * z + torch.sin(d_mid) * F_t
-            sigma_mid = inv_omega_fn(omega_mid)
-            A_mid = torch.cos(omega_mid) * z_mid + torch.sin(omega_mid) * drift(z_mid * phi_fn(sigma_mid), sigma_mid)
-            F_tilde = (A_mid - torch.cos(omega_t) * z) / torch.sin(omega_t)
-            z = torch.cos(delta) * z + torch.sin(delta) * F_tilde
+          z = torch.cos(delta) * z + torch.sin(delta) * F_t  # exact step for constant D (= DDIM)
           trajectories.append((z * phi_fn(sigma_s) * float(s(time_steps[i + 1]))).float())
-      else:
+      elif solver_order == 2:
+        if multistep == False:
+          ## Singlestep solver
+          for i in range(n):
+            sigma_t, sigma_s = float(sigma_steps[i]), float(sigma_steps[i + 1])
+            omega_t, omega_s = omega_fn(sigma_t), omega_fn(sigma_s)
+            delta = omega_t - omega_s
+            F_t = drift(z * phi_fn(sigma_t), sigma_t)
+            if i == n - 1:                       
+              z = torch.cos(delta) * z + torch.sin(delta) * F_t
+            else:
+              if not centroid:
+                omega_mid = 0.5 * (omega_t + omega_s)
+              else:
+                M_0 = 1 / torch.tan(omega_s) - 1 / torch.tan(omega_t)
+                M_1 = torch.log(torch.sin(omega_t) / torch.sin(omega_s)) - delta / torch.tan(omega_s)
+                omega_mid = omega_t + M_1 / M_0
+              d_mid = omega_t - omega_mid
+              z_mid = torch.cos(d_mid) * z + torch.sin(d_mid) * F_t
+              sigma_mid = inv_omega_fn(omega_mid)
+              A_mid = torch.cos(omega_mid) * z_mid + torch.sin(omega_mid) * drift(z_mid * phi_fn(sigma_mid), sigma_mid)
+              F_tilde = (A_mid - torch.cos(omega_t) * z) / torch.sin(omega_t)
+              z = torch.cos(delta) * z + torch.sin(delta) * F_tilde
+            trajectories.append((z * phi_fn(sigma_s) * float(s(time_steps[i + 1]))).float())
+    else:
+        assert solver_order in [2, 3], "For multistep solver, order need to be at least 2"
+        assert centroid or solver_order < 3, "order 3 needs centroid = True"
         ## Multistep solver
         model_prev_list = [torch.cos(omega_max) * z + torch.sin(omega_max) * drift(z * phi_fn(sigma_max), sigma_max)] # Storing D_theta / sigma_data defined in Karras paper  
         sigma_prev_list = [sigma_max]
@@ -467,9 +493,11 @@ class VPEGaussianDiffusion(GaussianDiffusion):
           model_prev_list.append(torch.cos(omega) * z + torch.sin(omega) * drift(z * phi_fn(sigma), sigma)) 
           sigma_prev_list.append(sigma)
         
-        for i in range(solver_order, n):
+        for i in range(solver_order, n + 1):
           sigma_s = float(sigma_steps[i])
-          if i == n - 1:                       
+          omega_s = omega_fn(sigma_s)
+          z_prev = z 
+          if i == n:                       
             z = model_prev_list[-1]
           else:
             z = self.fast_variance_multistep_update(
@@ -481,15 +509,53 @@ class VPEGaussianDiffusion(GaussianDiffusion):
               solver_order = solver_order, 
               centroid = centroid, 
             ) 
-          
-            for  j in range(order - 1): 
+           
+            for j in range(solver_order - 1): 
               sigma_prev_list[j] = sigma_prev_list[j + 1] 
               model_prev_list[j] = model_prev_list[j + 1]
             
             sigma_prev_list[-1] = sigma_s
             model_prev_list[-1] = torch.cos(omega_s) * z + torch.sin(omega_s) * drift(z * phi_fn(sigma_s), sigma_s) 
             
-          trajectories.append((z * phi_fn(sigma_s) * float(s(time_steps[i + 1]))).float())
+          if corrector and i < n:
+            if solver_order == 2:  
+              model_prev_a, model_prev_b = model_prev_list[-2], model_prev_list[-1]
+              sigma_prev_a, sigma_prev_b = sigma_prev_list[-2], sigma_prev_list[-1]
+              omega_prev_a, omega_prev_b = omega_fn(sigma_prev_a), omega_fn(sigma_prev_b)
+              delta = omega_prev_a - omega_prev_b
+              if not centroid : 
+                D_corr = 0.5 * (model_prev_b - model_prev_a) + model_prev_a
+              else: 
+                M_0 = 1 / torch.tan(omega_prev_b) - 1 / torch.tan(omega_prev_a)
+                M_1 = torch.log(torch.sin(omega_prev_a) / torch.sin(omega_prev_b)) - delta / torch.tan(omega_prev_b)
+                D_corr = -M_1 / M_0 / delta * (model_prev_b - model_prev_a) + model_prev_a
+              F_corr = (D_corr - torch.cos(omega_prev_a) * z_prev) / torch.sin(omega_prev_a) 
+              z = torch.cos(delta) * z_prev + torch.sin(delta) * F_corr
+
+            elif solver_order == 3: 
+              model_prev_a, model_prev_b, model_prev_c = model_prev_list[-3], model_prev_list[-2], model_prev_list[-1] 
+              sigma_prev_a, sigma_prev_b, sigma_prev_c = sigma_prev_list[-3], sigma_prev_list[-2], sigma_prev_list[-1] 
+              omega_prev_a, omega_prev_b, omega_prev_c = omega_fn(sigma_prev_a), omega_fn(sigma_prev_b), omega_fn(sigma_prev_c) 
+              mid_ab = (omega_prev_a + omega_prev_b) * 0.5
+              mid_bc = (omega_prev_b + omega_prev_c) * 0.5
+              deriv_mid_ab = (model_prev_a - model_prev_b) / (omega_prev_a - omega_prev_b)
+              deriv_mid_bc = (model_prev_b - model_prev_c) / (omega_prev_b - omega_prev_c)
+
+              double_deriv = (deriv_mid_ab - deriv_mid_bc) / (mid_ab - mid_bc)
+              deriv_b = deriv_mid_bc + (omega_prev_b - mid_bc) * double_deriv
+
+              delta = omega_prev_b - omega_prev_c
+              M_0 = 1 / torch.tan(omega_prev_c) - 1 / torch.tan(omega_prev_b)
+              M_1 = torch.log(torch.sin(omega_prev_b) / torch.sin(omega_prev_c)) - delta / torch.tan(omega_prev_c)
+              m1 = M_1 / M_0
+              m2 = m1 ** 2 + delta ** 2 / 12.
+
+              D_corr = model_prev_b + m1 * deriv_b + 0.5 * m2 * double_deriv
+              F_corr = (D_corr - torch.cos(omega_prev_b) * z_prev) / torch.sin(omega_prev_b)
+              z = torch.cos(delta) * z_prev + torch.sin(delta) * F_corr
+          trajectories.append((z * phi_fn(sigma_s) * float(s(time_steps[i]))).float())
+
+        
 
     x = (z * phi_fn(sigma_min)).float()
     return x, torch.stack(trajectories, dim = 0)
